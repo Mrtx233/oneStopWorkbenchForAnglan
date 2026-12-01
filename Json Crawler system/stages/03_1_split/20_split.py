@@ -185,10 +185,10 @@ def split_by_title(csv_path, parts, title_col=config.DEFAULT_TITLE_COL,
     json_targets = {}
     for k, (bucket, md5_set) in enumerate(pairs, 1):
         part_name = f"{stem}_{k}"
-        # 每一份一个子文件夹，内部再分 csv/ 与 json/。
+        # 每一份一个子文件夹，内部再分 CSV/ 与 JSON/Data Analysis/。
         part_folder = outdir / part_name
-        csv_dir = part_folder / "csv"
-        json_dir = part_folder / "json"
+        csv_dir = part_folder / "CSV"
+        json_dir = part_folder / "JSON" / "Data Analysis"
         csv_dir.mkdir(parents=True, exist_ok=True)
         json_dir.mkdir(parents=True, exist_ok=True)
         out_path, json_path = _available_output_paths(
@@ -216,8 +216,8 @@ def split_by_title_each(csv_path, title_col=config.DEFAULT_TITLE_COL,
     """按 title 切分：每个不同的 title 值独立写成一个 CSV 文件。
 
     同一 title 的行天然不跨文件（同一 md5 也只属于一个 title）。
-    输出结构：<stem>_按title拆分/<分类>/csv/<分类>.csv，对应 JSON 放到
-    <stem>_按title拆分/<分类>/json/<分类>.json（由 split_json_by_md5 按 json_targets 写入）。
+    输出结构：<stem>_按title拆分/<分类>/CSV/<分类>.csv，对应 JSON 放到
+    <stem>_按title拆分/<分类>/JSON/Data Analysis/<分类>.json（由 split_json_by_md5 按 json_targets 写入）。
     返回统计 dict，失败返回 None。
     """
     csv_path = Path(csv_path)
@@ -254,10 +254,10 @@ def split_by_title_each(csv_path, title_col=config.DEFAULT_TITLE_COL,
         used_names[name] = count + 1
         if count:
             name = f"{name}_{count + 1}"
-        # 每个分类一个子文件夹，内部再分 csv/ 与 json/。
+        # 每个分类一个子文件夹，内部再分 CSV/ 与 JSON/Data Analysis/。
         cat_folder = out_folder / name
-        csv_dir = cat_folder / "csv"
-        json_dir = cat_folder / "json"
+        csv_dir = cat_folder / "CSV"
+        json_dir = cat_folder / "JSON" / "Data Analysis"
         csv_dir.mkdir(parents=True, exist_ok=True)
         json_dir.mkdir(parents=True, exist_ok=True)
         out_path, json_path = _available_output_paths(

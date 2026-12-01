@@ -45,6 +45,9 @@ SLIM_SUFFIX = "_图片精简"
 # JSON 尺码调整的 Size 字段名与跳过文件。
 SIZE_FIELD = "Size"
 SIZE_SKIP_NAMES = {"links_index.json"}
+
+# 图片下载默认站点（功能 9）：WordPress 地址默认值，用户可在面板里修改。
+DEFAULT_WP_SITE = "https://willowyns.com/"
 # 阶段 02 的 SIZE_VALUES_BY_COUNT 取不到时的内置兜底（同值）。
 SIZE_FALLBACK_PRESETS = {
     2: ["S", "M"],

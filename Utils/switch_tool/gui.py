@@ -21,6 +21,7 @@ from workbench_ui import WorkbenchNav, choose_font, MONO_FONTS, apply_workbench_
 
 from .constants import (
     DEFAULT_TITLE_COL, DEFAULT_PRICE_COL, DEFAULT_PARTS, SRC_ONLY_KEEP,
+    DEFAULT_WP_SITE,
 )
 from .utils import strip_quotes
 from .theme import (
@@ -32,6 +33,7 @@ from .features import split_by_title as split_by_title_mod
 from .features import split_by_title_each as split_by_title_each_mod
 from .features import slim_src_links as slim_src_links_mod
 from .features import json_sizes
+from .features import image_downloader as image_downloader_mod
 
 TOOL_DETAILS = (
     ("WP 价格检查", "核对 WP 商品价格，定位需要关注的价格记录。", "核对商品价格"),
@@ -42,6 +44,7 @@ TOOL_DETAILS = (
     ("CSV 按 title 切分", "按每个商品标题分别输出文件，便于逐款整理。", "逐款输出文件"),
     ("图片链接精简", "保留规格引用图片，精简其余图片链接。", "整理商品图片"),
     ("JSON 尺码调整", "先检查商品尺码，再按预设或自定义序列统一调整。", "统一商品尺码"),
+    ("图片下载", "从 CSV 的 Images 列下载图片，并替换为 WordPress 上传路径。", "下载商品图片"),
 )
 
 
@@ -97,7 +100,7 @@ class SwitchToolGui:
         workspace.grid(row=0, column=2, sticky="nsew")
         workspace.columnconfigure(0, weight=1)
         workspace.rowconfigure(4, weight=1)
-        self.tool_number = StringVar(value="01 / 08")
+        self.tool_number = StringVar(value="01 / 09")
         self.tool_title = StringVar()
         self.tool_description = StringVar()
         ttk.Label(workspace, textvariable=self.tool_number, foreground=PRIMARY,
@@ -162,7 +165,7 @@ class SwitchToolGui:
         self.status_dot.grid(row=0, column=0, padx=(0, 8))
         self.status_dot_item = self.status_dot.create_oval(1, 1, 7, 7, fill=MUTED, outline="")
         ttk.Label(status_bar, textvariable=self.status).grid(row=0, column=1, sticky="w")
-        ttk.Label(status_bar, text="8 个商品数据工具").grid(row=0, column=2, sticky="e")
+        ttk.Label(status_bar, text="9 个商品数据工具").grid(row=0, column=2, sticky="e")
 
         # ── 通用工具面板 ──
         operations = [
@@ -189,6 +192,9 @@ class SwitchToolGui:
 
         # ── 第 8 个：JSON 尺码调整 ──
         self._build_size_panel(7)
+
+        # ── 第 9 个：图片下载 ──
+        self._build_image_downloader_panel(8)
 
         self.select_tab(operations[0][0])
 
@@ -697,6 +703,116 @@ class SwitchToolGui:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # ---------- 图片下载面板 ----------
+
+    def _build_image_downloader_panel(self, idx):
+        internal_name = "图片下载"
+        f = ttk.Frame(self.cards_frame)
+        self.frames[internal_name] = f
+
+        self.download_csv_var = StringVar()
+        self.download_site_var = StringVar(value=DEFAULT_WP_SITE)
+        self.download_workers_var = IntVar(value=20)
+
+        content = ttk.Frame(f)
+        content.pack(fill="x", expand=False)
+        content.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            content,
+            text=("从 CSV 的 Images 列下载图片，统一转为 JPG，\n"
+                  "并把成功下载的链接替换为 WordPress 上传路径。"),
+            font=("Microsoft YaHei UI", 10),
+            foreground=MUTED, wraplength=480, justify="left",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 15))
+
+        ttk.Label(content, text="CSV 源文件").grid(
+            row=1, column=0, sticky="w", padx=(0, 12), pady=6)
+        ttk.Entry(content, textvariable=self.download_csv_var).grid(
+            row=1, column=1, sticky="ew", pady=6)
+        ttk.Button(content, text="选择 CSV",
+                   command=self._browse_download_csv).grid(
+            row=1, column=2, padx=(12, 0), pady=6)
+
+        ttk.Label(content, text="WordPress 站点").grid(
+            row=2, column=0, sticky="w", padx=(0, 12), pady=6)
+        ttk.Entry(content, textvariable=self.download_site_var).grid(
+            row=2, column=1, sticky="ew", pady=6)
+
+        ttk.Label(content, text="并发线程数（1–50）").grid(
+            row=3, column=0, sticky="w", padx=(0, 12), pady=6)
+        ttk.Spinbox(content, from_=1, to=50, width=8,
+                    textvariable=self.download_workers_var).grid(
+            row=3, column=1, sticky="w", pady=6)
+
+        run_button = ttk.Button(content, text="开始下载", style="Primary.TButton",
+                                command=self._run_image_downloader)
+        run_button.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(15, 0))
+        self.run_buttons.append(run_button)
+
+        self._create_nav_button(idx, internal_name, "图片下载")
+
+    def _browse_download_csv(self):
+        selected = filedialog.askopenfilename(
+            title="选择 CSV 文件",
+            filetypes=[("CSV 文件", "*.csv"), ("所有文件", "*.*")],
+        )
+        if not selected:
+            return
+        self.download_csv_var.set(strip_quotes(selected))
+        domain = image_downloader_mod._extract_domain_from_name(selected)
+        if domain:
+            self.download_site_var.set(f"https://{domain}/")
+            self.log(f"已从文件名识别域名: {domain}，自动填入地址 https://{domain}/")
+
+    def _run_image_downloader(self):
+        csv_file = strip_quotes(self.download_csv_var.get())
+        if not csv_file:
+            messagebox.showwarning("缺少文件", "请先选择 CSV 文件。")
+            return
+        if not Path(csv_file).exists():
+            messagebox.showerror("路径不存在", csv_file)
+            return
+
+        wp_site = self.download_site_var.get().strip()
+        if not wp_site:
+            messagebox.showwarning("提示", "请填写 WordPress 站点地址。")
+            return
+        if not wp_site.startswith("https://"):
+            messagebox.showwarning("提示", "WordPress 地址必须以 https:// 开头。")
+            return
+
+        try:
+            workers = int(self.download_workers_var.get())
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("提示", "并发线程数必须是数字。")
+            return
+        if workers < 1 or workers > 50:
+            messagebox.showwarning("提示", "并发线程数必须在 1-50 之间。")
+            return
+
+        self.set_running(True)
+        self._log_separator("图片下载")
+        self.log(f"CSV 文件: {csv_file}")
+        self.log(f"WordPress 地址: {wp_site}")
+        self.log(f"下载线程数: {workers}")
+
+        def worker():
+            try:
+                stat = image_downloader_mod.download_images(
+                    csv_file, wp_site, workers=workers, log=self.log)
+                self.log("-" * 60)
+                self.log(f"完成：共 {stat['total']} 张，成功 {stat['success']}，失败 {stat['failed']}")
+                self.log(f"新 CSV 文件: {stat['new_csv']}")
+                self.log(f"图片目录: {stat['image_dir']}")
+            except Exception as exc:
+                self.log(f"失败: {exc}")
+                self.root.after(0, messagebox.showerror, "运行失败", str(exc))
+            finally:
+                self.root.after(0, lambda: self.set_running(False))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     # ---------- 公共 UI ----------
 
     def _resize_workspace(self, event):
@@ -731,7 +847,7 @@ class SwitchToolGui:
             else:
                 self.frames[n].pack_forget()
         index = list(self.tab_buttons).index(name)
-        self.tool_number.set(f"{index + 1:02d} / 08")
+        self.tool_number.set(f"{index + 1:02d} / 09")
         self.tool_title.set(TOOL_DETAILS[index][0])
         self.tool_description.set(TOOL_DETAILS[index][1])
         self.form_canvas.yview_moveto(0)

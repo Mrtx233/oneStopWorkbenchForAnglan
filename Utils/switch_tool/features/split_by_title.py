@@ -121,9 +121,11 @@ def split_by_title(csv_path, parts, title_col=DEFAULT_TITLE_COL, price_col=DEFAU
 
     stem = csv_path.stem
     outdir = csv_path.parent
+    out_folder = outdir / f"{stem}_均分"
+    out_folder.mkdir(exist_ok=True)
     outputs = []
     for k, bucket in enumerate(buckets, 1):
-        out_path = available_split_path(outdir / f"{stem}_{k}.csv", overwrite)
+        out_path = available_split_path(out_folder / f"{stem}_{k}.csv", overwrite)
         save_split_workbook(out_path, header, bucket, overwrite=overwrite)
         outputs.append(out_path)
         log(f"[完成] {out_path.name} -> {len(bucket)} 行")
