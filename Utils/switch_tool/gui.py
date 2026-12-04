@@ -17,7 +17,9 @@ from tkinter.scrolledtext import ScrolledText
 _UTILS_PATH = str(Path(__file__).resolve().parents[1])
 if _UTILS_PATH not in sys.path:
     sys.path.insert(0, _UTILS_PATH)
-from workbench_ui import WorkbenchNav, choose_font, MONO_FONTS, apply_workbench_controls
+from workbench_ui import (
+    WorkbenchNav, choose_font, MONO_FONTS, apply_workbench_controls, show_stacked_page,
+)
 
 from .constants import (
     DEFAULT_TITLE_COL, DEFAULT_PRICE_COL, DEFAULT_PARTS, SRC_ONLY_KEEP,
@@ -65,6 +67,13 @@ class SwitchToolGui:
         self.run_buttons = []
         self.tab_buttons = {}
         self.frames = {}
+        self._active_tab = None
+        self._form_width = None
+        self._form_height = None
+        self._form_scrollregion = None
+        self._form_layout_job = None
+        self._form_wrap_labels = []
+        self._reset_form_scroll = False
         self.running = False
         self._size_checked = None
         self._size_files = []
@@ -125,9 +134,9 @@ class SwitchToolGui:
         self.form_canvas.configure(yscrollcommand=form_scroll.set)
         self.cards_frame = ttk.Frame(self.form_canvas)
         self._form_window = self.form_canvas.create_window(0, 0, anchor="nw", window=self.cards_frame)
-        self.cards_frame.bind("<Configure>", lambda _e: self.form_canvas.configure(
-            scrollregion=self.form_canvas.bbox("all")))
+        self.cards_frame.bind("<Configure>", self._queue_form_layout)
         self.form_canvas.bind("<Configure>", self._resize_workspace)
+        self.form_canvas.bind("<Destroy>", self._cancel_form_layout)
 
         log_frame = ttk.Frame(shell, padding=(16, 20))
         log_frame.grid(row=0, column=4, sticky="nsew")
@@ -195,6 +204,18 @@ class SwitchToolGui:
 
         # ── 第 9 个：图片下载 ──
         self._build_image_downloader_panel(8)
+
+        # 页面只布局一次；容器高度由当前页决定，避免隐藏的长表单撑大滚动区。
+        for page in self.frames.values():
+            page.place(x=0, y=0, relwidth=1)
+            page.bind("<Configure>", self._queue_form_layout)
+            pending = [page]
+            while pending:
+                widget = pending.pop()
+                pending.extend(widget.winfo_children())
+                if (widget.winfo_class() in ("TLabel", "Label")
+                        and widget.winfo_pixels(widget.cget("wraplength") or 0)):
+                    self._form_wrap_labels.append(widget)
 
         self.select_tab(operations[0][0])
 
@@ -815,16 +836,44 @@ class SwitchToolGui:
 
     # ---------- 公共 UI ----------
 
-    def _resize_workspace(self, event):
-        self.form_canvas.itemconfigure(self._form_window, width=max(1, event.width))
-        self.tool_description_label.configure(wraplength=max(240, event.width))
-        def wrap_labels(parent):
-            for widget in parent.winfo_children():
-                if (widget.winfo_class() in ("TLabel", "Label")
-                        and widget.winfo_pixels(widget.cget("wraplength") or 0)):
-                    widget.configure(wraplength=max(240, event.width - 10))
-                wrap_labels(widget)
-        wrap_labels(self.cards_frame)
+    def _resize_workspace(self, _event):
+        self._queue_form_layout()
+
+    def _queue_form_layout(self, _event=None):
+        if self._form_layout_job is None:
+            self._form_layout_job = self.root.after_idle(self._layout_form)
+
+    def _cancel_form_layout(self, _event=None):
+        if self._form_layout_job is not None:
+            self.root.after_cancel(self._form_layout_job)
+            self._form_layout_job = None
+
+    def _layout_form(self):
+        self._form_layout_job = None
+        width = max(1, self.form_canvas.winfo_width())
+        if width != self._form_width:
+            self._form_width = width
+            self.form_canvas.itemconfigure(self._form_window, width=width)
+            self.tool_description_label.configure(wraplength=max(240, width))
+            for label in self._form_wrap_labels:
+                label.configure(wraplength=max(240, width - 10))
+            # 等待换行后的请求高度稳定，再统一更新滚动区。
+            self._queue_form_layout()
+            return
+        page = self.frames.get(self._active_tab)
+        if page is None:
+            return
+        height = max(1, page.winfo_reqheight())
+        if height != self._form_height:
+            self._form_height = height
+            self.form_canvas.itemconfigure(self._form_window, height=height)
+        region = (0, 0, width, height)
+        if region != self._form_scrollregion:
+            self._form_scrollregion = region
+            self.form_canvas.configure(scrollregion=region)
+        if self._reset_form_scroll:
+            self.form_canvas.yview_moveto(0)
+            self._reset_form_scroll = False
 
     def _create_nav_button(self, idx, internal_name, display_text):
         """保留原有索引与名称，以紧凑纵向导航展示八个工具。"""
@@ -839,18 +888,19 @@ class SwitchToolGui:
         self._append_log(f"[{time.strftime('%H:%M:%S')}][{name}]======================")
 
     def select_tab(self, name):
-        """切换选中功能面板，更新按钮高亮状态"""
+        """切换选中功能面板；同页点击不改布局、滚动或日志。"""
+        if name == self._active_tab:
+            return
+        index = list(self.tab_buttons).index(name)
+        self._active_tab = name
+        show_stacked_page(self.frames, name)
         for n, btn in self.tab_buttons.items():
             btn.set_selected(n == name)
-            if n == name:
-                self.frames[n].pack(fill="both", expand=True)
-            else:
-                self.frames[n].pack_forget()
-        index = list(self.tab_buttons).index(name)
         self.tool_number.set(f"{index + 1:02d} / 09")
         self.tool_title.set(TOOL_DETAILS[index][0])
         self.tool_description.set(TOOL_DETAILS[index][1])
-        self.form_canvas.yview_moveto(0)
+        self._reset_form_scroll = True
+        self._queue_form_layout()
         self._log_separator(name)
 
     def browse_file(self, var, filetypes):

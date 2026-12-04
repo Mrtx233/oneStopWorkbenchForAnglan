@@ -12,7 +12,7 @@ if str(UTILS_DIR) not in sys.path:
     sys.path.insert(0, str(UTILS_DIR))
 from workbench_ui import (
     BG, FOCUS, HOVER, INPUT, LINE, MUTED, SELECTION, SELECTION_FG, SIDE, SOFT, SURFACE,
-    TEXT, WorkbenchNav, apply_workbench_controls,
+    TEXT, WorkbenchNav, apply_workbench_controls, show_stacked_page,
 )
 from jsonl_store import load_records as load_jsonl_records, save_records as save_jsonl_records
 
@@ -202,11 +202,16 @@ class LinkBrowserApp:
 
         self.path_stack = []
         self._current_items = []
+        self._rows = {}
+        self._column_resize_job = None
+        self._column_layout_key = None
+        self._heading_state = None
 
         self.status_filter = "全部"
         self._detail_record = None
+        self._detail_values = {}
 
-        self.current_page = "library"
+        self.current_page = None
 
         self._setup_styles()
         self._build_app()
@@ -338,6 +343,10 @@ class LinkBrowserApp:
         self.add_page = tk.Frame(self.page_host, bg=C["card"])
         self._build_library_page()
         self._build_add_page()
+        self.pages = {"library": self.library_page, "add": self.add_page}
+        # place 不传播隐藏页的请求尺寸，页面始终填满现有的弹性容器。
+        for page in self.pages.values():
+            page.place(x=0, y=0, relwidth=1, relheight=1)
         tk.Frame(self.main, bg=C["line"], height=1).grid(row=3, column=0, sticky="ew")
         self._build_statusbar()
 
@@ -396,20 +405,19 @@ class LinkBrowserApp:
     # ========================================================
 
     def switch_page(self, page):
+        if page == self.current_page:
+            return
+        show_stacked_page(self.pages, page)
         self.current_page = page
         self._set_active_nav(page)
         if page == "library":
-            self.add_page.pack_forget()
             self.page_title.config(text="浏览链接")
             self.page_subtitle.config(text="按批次和分类查看链接，记录审核状态与备注")
             self.header_action.config(text="新增链接", style="Primary.TButton", command=lambda: self.switch_page("add"))
-            self.library_page.pack(fill=tk.BOTH, expand=True)
         else:
-            self.library_page.pack_forget()
             self.page_title.config(text="新增链接")
             self.page_subtitle.config(text="每行填写链接和分类，保存时自动编号")
             self.header_action.config(text="返回链接库", style="TButton", command=lambda: self.switch_page("library"))
-            self.add_page.pack(fill=tk.BOTH, expand=True)
 
     # ========================================================
     # Library page
@@ -687,8 +695,9 @@ class LinkBrowserApp:
 
         self.listbox.bind(
             "<Configure>",
-            self._resize_columns,
+            self._request_column_resize,
         )
+        self.listbox.bind("<Destroy>", self._cancel_column_resize)
         self.listbox.bind("<FocusIn>", lambda e: tree_frame.config(highlightbackground=C["focus"]))
         self.listbox.bind("<FocusOut>", lambda e: tree_frame.config(highlightbackground=C["line"]))
 
@@ -1536,11 +1545,46 @@ class LinkBrowserApp:
     # Navigation
     # ========================================================
 
-    def show_batches(self):
+    def _update_rows(self, rows):
+        """复用仍可见的行；仅增删、移动或更新实际变化的内容。"""
+        previous_children = self.listbox.get_children()
+        previous_view = self.listbox.yview()
+        previous_rows = self._rows
+        row_state = {}
+        ordered_ids = []
 
-        self.listbox.delete(
-            *self.listbox.get_children()
-        )
+        for index, (key, values) in enumerate(rows):
+            # Tk 读取 values 时会将 00001 变成整数 1，缓存传入值可避免误判。
+            values = tuple(map(str, values))
+            tags = ("row_odd" if index % 2 else "row_even",)
+            previous = previous_rows.get(key)
+            if previous is None:
+                item = self.listbox.insert("", tk.END, values=values, tags=tags)
+            else:
+                item, current_values, current_tags = previous
+                changes = {}
+                if current_values != values:
+                    changes["values"] = values
+                if current_tags != tags:
+                    changes["tags"] = tags
+                if changes:
+                    self.listbox.item(item, **changes)
+            row_state[key] = (item, values, tags)
+            ordered_ids.append(item)
+
+        removed = [row[0] for key, row in previous_rows.items() if key not in row_state]
+        if removed:
+            self.listbox.delete(*removed)
+        if self.listbox.get_children() != tuple(ordered_ids):
+            for index, item in enumerate(ordered_ids):
+                self.listbox.move(item, "", index)
+        self._rows = row_state
+
+        if previous_children != tuple(ordered_ids):
+            retained = previous_rows.keys() & row_state.keys()
+            self.listbox.yview_moveto(previous_view[0] if retained else 0)
+
+    def show_batches(self):
 
         self.path_stack = []
         self._current_items = []
@@ -1574,42 +1618,19 @@ class LinkBrowserApp:
         )
 
         self._clear_detail()
+        self.selection_count.config(text="未选择")
+        rows = []
 
-        for row_index, batch in enumerate(sorted(
-            self.tree,
-            reverse=True,
-        )):
+        for batch in sorted(self.tree, reverse=True):
+            total = sum(len(items) for items in self.tree[batch].values())
+            rows.append((("batch", batch), (batch, len(self.tree[batch]), total, "", "")))
 
-            total = sum(
-                len(items)
-                for items in self.tree[
-                    batch
-                ].values()
-            )
-
-            self.listbox.insert(
-                "",
-                tk.END,
-
-                values=(
-                    batch,
-                    len(self.tree[batch]),
-                    total,
-                    "",
-                    "",
-                ),
-                tags=("row_odd" if row_index % 2 else "row_even",),
-            )
-
+        self._update_rows(rows)
         self.set_status(
             f"{len(self.records)} 条链接"
         )
 
     def show_types(self, batch):
-
-        self.listbox.delete(
-            *self.listbox.get_children()
-        )
 
         self.path_stack = [
             ("batch", batch)
@@ -1658,40 +1679,19 @@ class LinkBrowserApp:
             ),
         )
 
-        for row_index, type_name in enumerate(ordered):
-
-            items = types[
-                type_name
-            ]
-
-            unused = sum(
-                record.get("status") == STATUS_NEW
-                for record in items
-            )
-
-            self.listbox.insert(
-                "",
-                tk.END,
-
-                values=(
-                    type_name,
-                    len(items),
-                    unused,
-                    "",
-                    "",
-                ),
-                tags=("row_odd" if row_index % 2 else "row_even",),
-            )
+        rows = []
+        for type_name in ordered:
+            items = types[type_name]
+            unused = sum(record.get("status") == STATUS_NEW for record in items)
+            rows.append((("type", batch, type_name), (type_name, len(items), unused, "", "")))
+        self._update_rows(rows)
+        self.selection_count.config(text="未选择")
 
     def show_links(
         self,
         batch,
         type_name,
     ):
-
-        self.listbox.delete(
-            *self.listbox.get_children()
-        )
 
         self.path_stack = [
             ("batch", batch),
@@ -1778,41 +1778,26 @@ class LinkBrowserApp:
 
         self._current_items = items
 
-        for row_index, record in enumerate(items):
-
-            status = record.get(
-                "status",
-                "",
-            )
-
-            self.listbox.insert(
-                "",
-                tk.END,
-
-                values=(
-                    record.get("id", ""),
-                    record.get("link", ""),
-                    status,
-                    record.get("note", ""),
-                    "复制",
-                ),
-                tags=("row_odd" if row_index % 2 else "row_even",),
-
-            )
+        # tree 重建仍引用同一批记录对象，不能用列表下标充当行身份。
+        self._update_rows([
+            (("record", id(record)), (
+                record.get("id", ""), record.get("link", ""),
+                record.get("status", ""), record.get("note", ""), "复制",
+            ))
+            for record in items
+        ])
 
         self.path_meta.config(
             text=f"{len(items)}/{len(all_items)}"
         )
 
-        self.selection_count.config(
-            text="未选择"
-        )
-
-        self._clear_detail()
-
-        self.root.after_idle(
-            self._resize_columns
-        )
+        selected_count = len(self.listbox.selection())
+        self.selection_count.config(text=f"{selected_count} 条" if selected_count else "未选择")
+        if self._detail_record is not None:
+            if any(record is self._detail_record for record in items):
+                self.show_record_detail(self._detail_record)
+            else:
+                self._clear_detail()
 
     def _refresh_links(self):
 
@@ -1890,27 +1875,44 @@ class LinkBrowserApp:
         anchors = ("w", "e", "e", "w", "center") if len(self.path_stack) < 2 else (
             "e", "w", "w", "w", "center",
         )
+        heading_state = (values, anchors)
+        if heading_state == self._heading_state:
+            return
+        self._heading_state = heading_state
         for column, value, anchor in zip(columns, values, anchors):
             self.listbox.heading(column, text=value, anchor=anchor)
             self.listbox.column(column, anchor=anchor)
 
-        self.root.after_idle(
-            self._resize_columns
-        )
+        self._request_column_resize()
 
     # ========================================================
     # Resize
     # ========================================================
+
+    def _request_column_resize(self, event=None):
+        if self._column_resize_job is None:
+            self._column_resize_job = self.root.after_idle(self._resize_columns)
+
+    def _cancel_column_resize(self, event=None):
+        if self._column_resize_job is not None:
+            self.root.after_cancel(self._column_resize_job)
+            self._column_resize_job = None
 
     def _resize_columns(
         self,
         event=None,
     ):
 
+        self._column_resize_job = None
         total = self.listbox.winfo_width()
 
         if total < 200:
             return
+
+        layout_key = (total, len(self.path_stack) == 2)
+        if layout_key == self._column_layout_key:
+            return
+        self._column_layout_key = layout_key
 
         # Batch / Type
         if len(self.path_stack) < 2:
@@ -2174,60 +2176,35 @@ class LinkBrowserApp:
     # ========================================================
 
     def _clear_detail(self):
-
+        if self._detail_record is None:
+            return
         self._detail_record = None
-
+        self._detail_values = {}
         self.detail_content.pack_forget()
-
-        self.detail_empty.pack(
-            fill=tk.BOTH,
-            expand=True,
-        )
+        self.detail_empty.pack(fill=tk.BOTH, expand=True)
 
     def show_record_detail(
         self,
         record,
     ):
-
+        changed_record = record is not self._detail_record
+        if self._detail_record is None:
+            self.detail_empty.pack_forget()
+            self.detail_content.pack(fill=tk.BOTH, expand=True)
         self._detail_record = record
+        if changed_record:
+            self.detail_canvas.yview_moveto(0)
 
-        self.detail_empty.pack_forget()
-
-        self.detail_content.pack(
-            fill=tk.BOTH,
-            expand=True,
-        )
-
-        self.detail_canvas.yview_moveto(0)
-
+        values = {key: str(record.get(key, "") or "-") for key in self.detail_labels}
         for key, label in self.detail_labels.items():
-
-            value = record.get(
-                key,
-                "",
-            )
-
-            label.config(
-                text=value or "-",
-                bg=C["card"],
-                fg=C["sub"],
-                padx=0,
-                pady=0,
-            )
-
-        status = record.get(
-            "status",
-            "",
-        )
-
-        self.detail_labels[
-            "status"
-        ].config(
-            bg=status_bg(status),
-            fg=status_fg(status),
-            padx=6,
-            pady=3,
-        )
+            if self._detail_values.get(key) == values[key]:
+                continue
+            options = dict(text=values[key], bg=C["card"], fg=C["sub"], padx=0, pady=0)
+            if key == "status":
+                status = record.get("status", "")
+                options.update(bg=status_bg(status), fg=status_fg(status), padx=6, pady=3)
+            label.config(**options)
+        self._detail_values = values
 
     def copy_current_detail_link(self):
 

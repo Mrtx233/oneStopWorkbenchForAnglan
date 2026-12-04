@@ -53,7 +53,14 @@ class WorkbenchNav(tk.Canvas):
         self.ui_font = choose_font(self)
         self.mono_font = choose_font(self, MONO_FONTS)
         self.selected = self.hovered = self.focused = False
-        self.bind('<Configure>', self._draw)
+        self._draw_state = {}
+        self._draw_job = None
+        self._background = self.create_rectangle(0, 0, 0, 0)
+        self._marker = self.create_rectangle(0, 0, 0, 0, fill=PRIMARY, outline='', state='hidden')
+        self._number = self.create_text(12, 0, anchor='w', font=(self.mono_font, 10))
+        self._title = self.create_text(40, 0, anchor='w', font=(self.ui_font, 11), fill=TEXT)
+        self.bind('<Configure>', self._request_draw)
+        self.bind('<Destroy>', self._cancel_draw)
         self.bind('<Button-1>', self._activate)
         self.bind('<Return>', self._activate)
         self.bind('<space>', self._activate)
@@ -68,27 +75,91 @@ class WorkbenchNav(tk.Canvas):
         return 'break'
 
     def _set_state(self, name, value):
+        value = bool(value)
+        if getattr(self, name) == value:
+            return
         setattr(self, name, value)
-        self._draw()
+        self._request_draw()
 
     def set_selected(self, value):
         self._set_state('selected', value)
 
-    def _draw(self, _event=None):
+    def _request_draw(self, _event=None):
+        if self._draw_job is None:
+            self._draw_job = self.after_idle(self._draw)
+
+    def _cancel_draw(self, _event=None):
+        if self._draw_job is not None:
+            self.after_cancel(self._draw_job)
+            self._draw_job = None
+
+    def _draw(self):
+        self._draw_job = None
         width, height = self.winfo_width(), self.winfo_height()
         if min(width, height) <= 2:
             return
-        self.delete('all')
         fill = RAISED if self.selected else SOFT if self.hovered else SIDE
         edge = FOCUS if self.focused else HOVER if self.selected else fill
-        self.create_rectangle(1, 1, width - 1, height - 1, fill=fill, outline=edge)
-        middle = height / 2
-        if self.selected:
-            self.create_rectangle(2, middle - 10, 4, middle + 10, fill=PRIMARY, outline='')
         label = f'{self.index:02d}' if isinstance(self.index, int) else str(self.index)
-        self.create_text(12, middle, text=label, anchor='w', font=(self.mono_font, 10),
-                         fill=PRIMARY if self.selected else MUTED)
-        self.create_text(40, middle, text=self.title, anchor='w', font=(self.ui_font, 11), fill=TEXT)
+        state = {
+            'size': (width, height), 'background': (fill, edge),
+            'selected': self.selected, 'number': (label, PRIMARY if self.selected else MUTED),
+            'title': self.title,
+        }
+        previous = self._draw_state
+        # 一轮焦点/悬停/选中事件合并后，只更新外观实际变化的图元。
+        if state['size'] != previous.get('size'):
+            middle = height / 2
+            self.coords(self._background, 1, 1, width - 1, height - 1)
+            self.coords(self._marker, 2, middle - 10, 4, middle + 10)
+            self.coords(self._number, 12, middle)
+            self.coords(self._title, 40, middle)
+        if state['background'] != previous.get('background'):
+            self.itemconfigure(self._background, fill=fill, outline=edge)
+        if state['selected'] != previous.get('selected'):
+            self.itemconfigure(self._marker, state='normal' if self.selected else 'hidden')
+        if state['number'] != previous.get('number'):
+            self.itemconfigure(self._number, text=label, fill=state['number'][1])
+        if state['title'] != previous.get('title'):
+            self.itemconfigure(self._title, text=self.title)
+        self._draw_state = state
+
+
+def show_stacked_page(pages, name):
+    """抬升已叠放的页面；隐藏页保留布局，但不参与键盘焦点遍历。"""
+    selected = pages[name]
+    move_focus = False
+    focus = selected.focus_get()
+    for key, page in pages.items():
+        active = key == name
+        if getattr(page, '_workbench_page_active', None) is active:
+            continue
+        if active:
+            for widget, takefocus in getattr(page, '_workbench_focus_options', ()):
+                try:
+                    widget.configure(takefocus=takefocus)
+                except tk.TclError:  # 页面隐藏期间控件可能已经销毁。
+                    pass
+            page._workbench_focus_options = []
+        else:
+            focus_options = []
+            pending = [page]
+            while pending:
+                widget = pending.pop()
+                pending.extend(widget.winfo_children())
+                move_focus = move_focus or widget is focus
+                try:
+                    takefocus = widget.cget('takefocus')
+                    if str(takefocus) != '0':
+                        focus_options.append((widget, takefocus))
+                        widget.configure(takefocus=0)
+                except tk.TclError:
+                    continue
+            page._workbench_focus_options = focus_options
+        page._workbench_page_active = active
+    selected.tkraise()
+    if move_focus:
+        selected.focus_set()
 
 
 def _control_image(root, fill, outline):
