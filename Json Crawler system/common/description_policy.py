@@ -7,17 +7,60 @@ from html.parser import HTMLParser
 
 # 按要求做不区分大小写的子串检查，currenc 同时覆盖 currency / currencies。
 DESCRIPTION_KEYWORDS = (
-    'Product ID', 'SPU', 'Article', 'shipping', 'delivery', 'refund', 'return',
-    'payment', 'paypal', 'credit card', 'currenc', 'privacy',
-    'personal information', 'terms', '@', 'artswardrobe', 'wowweary',
-    'artsweary', 'users-care', 'supportmail', 'marvelousee', 'facebook',
-    'instagram', 'see more', 'why us', 'sold out', 'tracking', 'insurance',
-    'tax', 'duties', 'postal', 'courier', 'customs', 'ShippingDelivery',
+    'Product ID',
+    'SPU',
+    'Article',
+    'shipping',
+    'delivery',
+    'refund',
+    'return',
+    'payment',
+    'paypal',
+    'credit card',
+    'currenc',
+    'privacy',
+    'personal information',
+    'terms',
+    '@',
+    'artswardrobe',
+    'wowweary',
+    'artsweary',
+    'users-care',
+    'supportmail',
+    'marvelousee',
+    'facebook',
+    'instagram',
+    'see more',
+    'why us',
+    'sold out',
+    'tracking',
+    'insurance',
+    'tax',
+    'duties',
+    'postal',
+    'courier',
+    'customs',
+    'ShippingDelivery',
     'after-sale',
-    'youtube', 'tiktok', 'twitter', 'pinterest', 'Anniversary promotion',
-    'Thank you very much for visiting our store', 'Happy Shopping', 'Add to Cart',
-    'Trusted by 10K+ happy customers', 'Price is limited',
-    'How to choose your size', 'Fit Finder', 'Size guide help you',
+    'youtube',
+    'tiktok',
+    'twitter',
+    'pinterest',
+    'Anniversary promotion',
+    'Thank you very much for visiting our store',
+    'Happy Shopping',
+    'Add to Cart',
+    'Trusted by 10K+ happy customers',
+    'Price is limited',
+    'How to choose your size',
+    'Fit Finder',
+    'Size guide help you',
+    # 供应来源、跨境属性、销售区域及品牌授权：整行删除字段名和字段值。
+    'Source Type',
+    'Cross-border',
+    'Main Downstream Sales Regions',
+    'Brand',
+    'Own Brand Available for Authorization',
 )
 
 
@@ -27,37 +70,91 @@ def _term_pattern(term):
                        for word in term.split())
 
 
-KEYWORD_PATTERNS = {term: re.compile(_term_pattern(term), re.I)
-                    for term in DESCRIPTION_KEYWORDS}
+# 为每个关键词单独编译正则，供残留扫描逐项计数；re.I 表示忽略大小写。
+def _keyword_pattern(term):
+    if term == 'Brand':
+        # Brand 仅作为独立字段标签时属于元数据，避免误报 “Brand new ...”。
+        return re.compile(r'(?m:^\s*brand\s*(?:[:：=]|$))', re.I)
+    return re.compile(_term_pattern(term), re.I)
+
+
+KEYWORD_PATTERNS = {term: _keyword_pattern(term) for term in DESCRIPTION_KEYWORDS}
+# 用 | 合并为“任意关键词命中”；Brand 是字段标签，其余条目按子串匹配。
 KEYWORD_PATTERN = re.compile('|'.join(pattern.pattern for pattern in KEYWORD_PATTERNS.values()), re.I)
+
+# 供应来源字段只在行首作为字段标签出现时删除，避免把“Brand new …”商品文案误判为元数据。
+# 兼容字段值以冒号/等号分隔，或在表格/换行中与字段名分开。
+_SOURCE_METADATA_TERMS = (
+    'Source Type',
+    'Cross-border',
+    'Main Downstream Sales Regions',
+    'Brand',
+    'Own Brand Available for Authorization',
+)
+SOURCE_METADATA_PATTERN = re.compile(
+    r'(?m)^\s*(?:'
+    + '|'.join(_term_pattern(term) for term in _SOURCE_METADATA_TERMS)
+    + r')\s*(?:[:：=]|$)',
+    re.I,
+)
+
+
+# 段落过滤规则：关键词清单之外，再补充以下政策、客服及引导文案。
+# 命中后的删除范围由 _filter_node 决定，这里只负责判断是否出现相关文字。
 POLICY_PATTERN = re.compile(
     KEYWORD_PATTERN.pattern
+    # 处理、备货、测试、收货时效，如 processing time、receiving time。
     + r'|\b(?:processing|stocking|test|receiving)\s*time\b'
+    # 预购（preorder / pre-order / pre order）及国际配送说明。
     + r'|\bpre[-\s]?order\b|\bship\s+internationally\b'
+    # “如何追踪我的订单”类 FAQ。
     + r'|\bhow\s+do\s+i\s+track\s+my\s+order\b'
+    # 满意度保证、无风险购买等店铺承诺。
     + r'|\bsatisfaction\s+guarantee\b|\brisk[-\s]?free\s+purchase\b'
+    # “如何支付订单”类 FAQ。
     + r'|\bhow\s+do\s+i\s+pay\s+for\s+my\s+order\b'
+    # 借记卡、信用卡/借记卡、3D Secure 验证及发卡机构说明。
     + r'|\b(?:credit\s*/\s*)?debit\s*card\b|\b3d\s*secure\b|\bcard\s*issuer\b'
+    # SSL、安全套接层、Cookie、GDPR 等安全和隐私政策。
     + r'|\bssl\b|\bsecure\s+sockets?\s+layer\b|\bcookies?\b|\bgdpr\b'
+    # 信息收集说明，以及中文预购、退款、退货、换货文字。
     + r'|\binformation\s+we\s+collect\b|预购|退款|退货|换货'
+    # “获一万多名顾客信赖”的促销话术，兼容 10K、10 K 和可选加号。
     + r'|\btrusted\s+by\s+10\s*k\s*\+?\s*happy\s*customers\b'
+    # “如何选择你的/合适的尺码”导航文案。
     + r'|\bhow\s+to\s+choose\s+(?:your|the\s+right)\s+size\b'
+    # Size guide(s) help you / can help you 等尺码引导文案。
     + r'|\bsize\s+guides?\s+(?:can\s+)?help\s+you\b',
     re.I,
 )
+
+# 常见政策/促销标题：帮助把普通 p、div 等元素识别为标题。
+# 是否从该标题开始删除后续正文，仍由 _policy_heading 和 _filter_node 判断。
 POLICY_HEADING_PATTERN = re.compile(
+    # 配送标题，兼容 standard / international / worldwide 及 information / policy / cost。
     r'(?:standard\s+|international\s+|worldwide\s+)?shipping(?:\s+(?:information|policy|cost))?'
+    # 退货、退款、换货标题，兼容单复数及 & / and 连接。
     r'|(?:returns?|refunds?)(?:\s+policy|\s*(?:&|and)?\s*exchanges?)?'
+    # “N 天无理由退货”标题。
     r'|\d+[-\s]day\s+no\s+questions\s+asked\s+return'
+    # 支付方式、隐私政策、条款与条件。
     r'|payment(?:\s+methods?)?|privacy(?:\s+policy)?|terms(?:\s+and\s+conditions)?'
+    # 售后服务、满意度保证、无风险购买。
     r'|after[-\s]?sale(?:\s+service)?|satisfaction\s+guarantee|risk[-\s]?free\s+purchase'
+    # Why us、Fit Finder、如何选择尺码等引导标题。
     r'|why\s*us|fit\s*finder|how\s+to\s+choose\s+your\s+size'
+    # 周年促销、购物祝语。
     r'|anniversary\s+promotion|happy\s+shopping',
     re.I,
 )
+
+# 来源货号局部删除规则：匹配“标签 + 编号”，供 _remove_identifiers 跨行内标签清理。
 IDENTIFIER_PATTERN = re.compile(
+    # Product ID 标签忽略大小写；编号必须是 10 位大写字母/数字，后面不能紧接字母数字。
     r'(?i:product\s*id)\s*[:：#=\-]?\s*[A-Z0-9]{10}(?![A-Za-z0-9])'
+    # SPU（可带“货号”）、Article number / Article no.，兼容常见分隔符。
     r'|(?i:spu(?:\s*货号)?|article\s*(?:number|no\.?))\s*[:：#=\-]?\s*'
+    # 上一分支的编号须含数字，可用连字符/下划线连接字母数字段。
     r'(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*'
 )
 VOID_TAGS = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
@@ -71,33 +168,57 @@ PARAGRAPH_TAGS = {'p', 'li', 'td', 'th', 'dt', 'dd', 'pre', 'figcaption',
                   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'summary'}
 TABLE_TAGS = {'table', 'colgroup', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th'}
 HIDDEN_TAGS = {'script', 'style', 'template', 'noscript', 'svg', 'video', 'iframe', 'object'}
+# 商品字段线索：在原始正文中识别，防止正常商品描述被误判为纯政策页。
 PRODUCT_FIELD_PATTERN = re.compile(
+    # 英文字段名：货号、面料、图案、商品详情、尺码表、模特等，带单词边界。
     r'\b(?:spu|sku|fabric|pattern|product\s*(?:id|details|description|features)|size\s*(?:chart|table)|model)\b'
+    # 对应的中文商品字段。
     r'|面料|材质|成分|图案|领型|袖长|衣长|版型|模特|商品详情|产品详情|尺码表',
     re.I,
 )
+
+# 更宽的商品内容线索：用于拆分混排段落，以及判断清洗后是否仍有商品信息。
 PRODUCT_INFO_PATTERN = re.compile(
     PRODUCT_FIELD_PATTERN.pattern
+    # 材质、成分、领型、尺寸等属性名，后面必须带英文或中文冒号。
     + r'|\b(?:material|composition|neckline|sleeves?|length|waist|bust|hips?|lining|'
     r'color|colour|measurements?|dimensions?|weight|package|fit|style|occasion)\s*[:：]'
+    # 材质词：棉、涤纶、雪纺、亚麻、羊毛、丝绸、牛仔、皮革、蕾丝、针织等。
     r'|\b(?:cotton|polyester|chiffon|linen|wool|silk|denim|leather|lace|knit|'
     r'corduroy|viscose|spandex|elastane|nylon|rayon|velvet|satin|fleece|'
+    # 服装类别：连衣裙、衬衫、裤子、半裙、夹克、外套、毛衣、卫衣等。
     r'dress|shirt|blouse|pants|trousers|skirt|jacket|coat|sweater|hoodie|'
+    # 商品特征：领型、袖子、口袋、抽绳、刺绣、花卉、弹性。
     r'neckline|sleeves?|pockets?|drawstring|embroidered|floral|stretchy)\b',
     re.I,
 )
+
+# 原始正文以 FAQ、问答、帮助中心、客服或联系我们开头时，作为纯政策页判断线索。
+# ^ 限制起点；末尾的单词边界避免把这些名称匹配成更长单词的一部分。
 FAQ_TITLE_PATTERN = re.compile(
     r'^(?:faq(?:s)?|frequently\s+asked\s+questions|questions\s*(?:and|&)\s*answers'
     r'|help\s*cent(?:er|re)|customer\s*(?:service|support)|contact\s*us)\b', re.I,
 )
+
+# 识别只剩客服标题或欢迎语的行；剩余各行都符合时，可据此清空纯政策描述。
+# ^ 和 $ 限定整行，只允许名称之后带空白、句点、感叹号、问号或中英文冒号。
 GENERIC_SERVICE_PATTERN = re.compile(
+    # FAQ、常见问题、问答。
     r'^(?:faq(?:s)?|frequently\s+asked\s+questions|questions\s*(?:and|&)\s*answers'
+    # 联系我们、需要帮助、客服、帮助中心（兼容 center / centre）。
     r'|contact\s*us|need\s*help|customer\s*(?:service|support)|help\s*cent(?:er|re)'
+    # Welcome / Welcome to our store / Welcome to our shop。
     r'|welcome(?:\s+to\s+our\s+(?:store|shop))?)[\s.!?:：]*$', re.I,
 )
+
+# 明确的商品章节标题：在政策删除范围内遇到时，允许恢复保留后续商品内容。
+# 调用处使用 fullmatch，要求整个标题符合；匹配前会去掉首尾空白和末尾冒号。
 PRODUCT_HEADING_PATTERN = re.compile(
+    # 商品详情、描述、特征、规格，product 前缀可省略。
     r'(?:product\s*)?(?:details|description|features|specifications)'
+    # 商品介绍、面料及护理、材质、图案。
     r'|about\s+this\s+product|fabric(?:\s*(?:and|&)\s*care)?|material|pattern'
+    # 尺码表（可带 for + 一个词）和模特信息。
     r'|size\s*(?:chart|table)(?:\s+for\s+\w+)?|model(?:\s+(?:info|information))?', re.I,
 )
 
@@ -302,6 +423,71 @@ def _is_block(node):
            any(_is_block(child) for child in node.children))
 
 
+def _remove_source_metadata(root):
+    """删除来源、跨境、销售区域整行；兼容 br、换行及跨行内标签的字段名。"""
+    def split_inline(node):
+        if isinstance(node, _Text):
+            return [[_Text(line)] for line in re.split(r'\r\n|[\r\n]', node.value)]
+        if node.tag == 'br':
+            return [[], []]
+        if node.tag in VOID_TAGS:
+            return [[node]]
+        groups = [[]]
+        for child in node.children:
+            pieces = split_inline(child)
+            groups[-1].extend(pieces[0])
+            groups.extend(pieces[1:])
+        return [[_Node(node.tag, list(node.attrs), group, node.closed)] if group else []
+                for group in groups]
+
+    def matches(nodes):
+        def metadata_text(node):
+            if isinstance(node, _Text):
+                return node.value
+            if node.tag == 'br':
+                return '\n'
+            return ''.join((('\n' + metadata_text(child) + '\n')
+                            if isinstance(child, _Node) and child.tag in BLOCK_TAGS
+                            else metadata_text(child)) for child in node.children)
+
+        text = ''.join(metadata_text(node) for node in nodes)
+        return SOURCE_METADATA_PATTERN.search(_normalized(text))
+
+    def visit(node):
+        kept, inline = [], []
+
+        def flush_inline():
+            if not matches(inline):
+                kept.extend(inline)
+            else:
+                groups = [[]]
+                for child in inline:
+                    pieces = split_inline(child)
+                    groups[-1].extend(pieces[0])
+                    groups.extend(pieces[1:])
+                lines = [group for group in groups if group and not matches(group)]
+                for index, group in enumerate(lines):
+                    if index:
+                        kept.append(_Node('br'))
+                    kept.extend(group)
+            inline.clear()
+
+        for child in node.children:
+            if not _is_block(child):
+                inline.append(child)
+                continue
+            flush_inline()
+            # 属性表常将字段名和值分成两个单元格，整行删除才不会留下 Factory Direct 等值。
+            if child.tag == 'tr' and matches([child]):
+                continue
+            visit(child)
+            kept.append(child)
+        flush_inline()
+        node.children = kept
+
+    visit(root)
+
+
 def _filter_node(node):
     text = _normalized(_policy_text(node))
     # 段落先整体判断，不能先删除内部 span 而留下半句政策或孤立编号。
@@ -451,6 +637,7 @@ def strip_description_policy(html, *, clear_policy_only=True):
     parser.feed(html)
     parser.close()
     _drop_hidden_nodes(parser.root)
+    _remove_source_metadata(parser.root)
     source_text = _normalized(_policy_text(parser.root))
     source_heading = _leading_heading(parser.root)
     _remove_identifiers(parser.root)
@@ -469,5 +656,12 @@ def scan_description_keywords(html):
     parser.feed(str(html or ''))
     parser.close()
     raw, text = _normalized(str(html or '')), _normalized(_text(parser.root))
-    return {term: max(len(pattern.findall(raw)), len(pattern.findall(text)))
-            for term, pattern in KEYWORD_PATTERNS.items()}
+    brand_raw = re.sub(r'<br\b[^>]*>', '\n', raw, flags=re.I)
+    brand_text = re.sub(r'<br\b[^>]*>', '\n', text, flags=re.I)
+    return {
+        term: max(
+            len(pattern.findall(brand_raw if term == 'Brand' else raw)),
+            len(pattern.findall(brand_text if term == 'Brand' else text)),
+        )
+        for term, pattern in KEYWORD_PATTERNS.items()
+    }

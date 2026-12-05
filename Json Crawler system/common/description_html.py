@@ -5,6 +5,36 @@ from html.parser import HTMLParser
 from common.description_policy import strip_description_policy
 
 
+# 描述保留正常标点、币种及尺寸单位，只过滤表情和相关组合标记。
+EMOJI_PATTERN = re.compile(
+    # 键帽表情整体删除，避免 1️⃣ / #️⃣ / *️⃣ 清理后留下普通数字或符号。
+    r'[0-9#*]\ufe0f?\u20e3'
+    r'|['
+    # BMP 内的表情字符：版权、商标、感叹/问号、信息标记。
+    r'\u00a9\u00ae\u203c\u2049\u2122\u2139'
+    # 表情箭头、时钟、键盘、播放控制及几何图标。
+    r'\u2194-\u2199\u21a9-\u21aa\u231a-\u231b\u2328\u23cf'
+    r'\u23e9-\u23f3\u23f8-\u23fa\u24c2\u25aa-\u25ab\u25b6\u25c0\u25fb-\u25fe'
+    # 天气、手势、星座、棋子、爱心、宗教、工具、警告及交通等表情。
+    r'\u2600-\u2604\u260e\u2611\u2614-\u2615\u2618\u261d'
+    r'\u2620\u2622-\u2623\u2626\u262a\u262e-\u262f\u2638-\u263a'
+    r'\u2640\u2642\u2648-\u2653\u265f-\u2660\u2663\u2665-\u2666\u2668'
+    r'\u267b\u267e-\u267f\u2692-\u2697\u2699\u269b-\u269c\u26a0-\u26a1\u26a7'
+    r'\u26aa-\u26ab\u26b0-\u26b1\u26bd-\u26be\u26c4-\u26c5\u26c8\u26ce-\u26cf'
+    r'\u26d1\u26d3-\u26d4\u26e9-\u26ea\u26f0-\u26f5\u26f7-\u26fa\u26fd'
+    # 剪刀、勾叉、闪光、雪花、爱心、装饰箭头、星星等表情。
+    r'\u2702\u2705\u2708-\u270d\u270f\u2712\u2714\u2716\u271d\u2721\u2728'
+    r'\u2733-\u2734\u2744\u2747\u274c\u274e\u2753-\u2755\u2757\u2763-\u2764'
+    r'\u2795-\u2797\u27a1\u27b0\u27bf\u2934-\u2935\u2b05-\u2b07'
+    r'\u2b1b-\u2b1c\u2b50\u2b55\u3030\u303d\u3297\u3299'
+    # 清除组合表情的零宽连接符、键帽标记及文本/表情样式选择符。
+    r'\u200d\u20e3\ufe0e\ufe0f'
+    # 延续原有非 BMP 字符过滤，涵盖人脸、肤色、旗帜等补充平面表情。
+    r'\U00010000-\U0010ffff'
+    r']'
+)
+
+
 # 清理规则：元素子树文本命中任一条，就移除该元素；
 # 不在任何元素内的裸文本命中则直接删除该行。
 # - made in：只认元素开头（允许前置符号与空白），如 <li>• Made in Poland</li>；
@@ -370,8 +400,8 @@ class CleanBodyHtmlParser(HTMLParser):
     def handle_data(self, data):
         if self.skip_stack:
             return
-        # 非 BMP 字符（含部分 emoji）无法稳定写入平台，直接丢弃
-        data = ''.join(ch for ch in data if ord(ch) <= 0xFFFF)
+        # 实体已由 HTMLParser 解码，正文中的表情和组合标记在此统一删除。
+        data = EMOJI_PATTERN.sub('', data)
         if not data:
             return
         text = self._current_text()

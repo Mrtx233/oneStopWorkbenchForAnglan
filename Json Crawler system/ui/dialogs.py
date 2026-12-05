@@ -7,6 +7,7 @@ from tkinter import filedialog, messagebox
 
 from app.constants import PROXY_SERVER
 from app.project_paths import REPO
+from app.url_utils import detect_domain_from_filename
 from app.user_settings import save_user_settings
 from common.step_loader import load_step
 
@@ -71,6 +72,23 @@ class CrawlerDialogs:
         if force_latest or selected is None or not selected.is_file():
             self.image_csv.set(str(latest.resolve()))
         self.status.set(f'找到 {len(candidates)} 个 WP 导出文件，最新：{latest.name}')
+
+    def sync_image_wp_site(self, *_):
+        # 与独立图片下载器一样从文件名识别域名；不读取父目录或图片来源地址。
+        source = self.image_csv.get().strip()
+        if source == getattr(self, '_image_domain_source', None):
+            return  # 重复扫描同一文件时保留用户手动修改的目标地址。
+        self._image_domain_source = source
+        previous_auto_site = getattr(self, '_image_auto_wp_site', '')
+        if previous_auto_site and self.image_wp_site.get().strip() == previous_auto_site:
+            self.image_wp_site.set('')
+        self._image_auto_wp_site = ''
+        domain = detect_domain_from_filename(source)
+        if domain:
+            site = f'https://{domain}/'
+            self.image_wp_site.set(site)
+            self._image_auto_wp_site = site
+            self.append_log(f'已从文件名识别域名，自动填入 WordPress 地址：{site}\n')
 
     def browse_image_csv(self):
         path = filedialog.askopenfilename(

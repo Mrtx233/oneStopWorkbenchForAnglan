@@ -32,7 +32,7 @@ python3 "Json Crawler system/main.py"
 | 04 价格与导出 | 默认 `CSV`，或指定 CSV / 目录 | 合并表、所选价格表、WooCommerce CSV、未使用库价 CSV |
 | 04.1 图片下载 | 阶段 04 的 `wp-*.csv` | `<WP 文件名>-images/`、`*-imageOK-时间戳.csv`、失败清单 |
 
-从头处理按 01 → 02 → 03 →（03.1 切分，可选）→ 04 →（04.1 图片下载，可选）分别执行。图片下载页可扫描原价/价格匹配目录中的最新 WP 导出，也可手动选择；需要填写目标 WordPress 地址。下载成功的图片链接会替换为该站点当年当月的 uploads 路径，失败链接保留原值并生成失败 URL / SKU 清单。界面每次只运行当前阶段，单独启动某阶段不会自动补跑前置阶段。
+从头处理按 01 → 02 → 03 →（03.1 切分，可选）→ 04 →（04.1 图片下载，可选）分别执行。图片下载页可扫描原价/价格匹配目录中的最新 WP 导出，也可手动选择；选择 `wp-<域名>...csv` 后会从文件名识别域名并预填目标 WordPress 地址，仍可手动修改。下载成功的图片链接会替换为该站点当年当月的 uploads 路径，失败链接保留原值并生成失败 URL / SKU 清单。界面每次只运行当前阶段，单独启动某阶段不会自动补跑前置阶段。
 
 ## 阶段一：链接采集
 
@@ -98,13 +98,13 @@ Color / Colour / Colors / Colours / 颜色 归一为 `Color`，Size / Sizes / �
 
 ### 描述与图片
 
-默认删除描述图片和表格。开启保留图片后，仅保留 `<img>` 的 `src`，不把 `data-src` 转成 `src`。开启保留表格后保留清洗后的表格；其他清洗不受影响。描述仍清理链接、视频和脚本等容器、资源与元信息标签、HTML 注释、普通标签属性以及 BMP 以外字符。
+默认删除描述图片和表格。开启保留图片后，仅保留 `<img>` 的 `src`，不把 `data-src` 转成 `src`。开启保留表格后保留清洗后的表格；其他清洗不受影响。描述仍清理链接、视频和脚本等容器、资源与元信息标签、HTML 注释、普通标签属性及表情字符（包括非 BMP 字符）。
 
 产地与 SKU 按三条规则清理：元素内文本命中 `sku`（前后不接字母）时移除该元素；`made in` 仅在元素文本以它开头（允许前置符号与空白）且整段就是这一句时移除该元素；不在任何标签内的裸文本按行命中后删除整行。以 `Made in` 开头的整句也会从句中摘除，同段其余句子保留。清洗后没有有效内容的标签及因此变空的祖先标签会移除；保留表格时仍保留空的 `td` / `th` 单元格，以免改变表格列结构。标签之间及标签内部由排版产生的换行、Tab 和缩进空白会压缩或删除，保留有效文字与标签层级。
 
-来源货号与店铺政策由 `common/description_policy.py` 继续清理：`Product ID` 后的 10 位大写字母数字、`SPU` 与 `Article number` 的标签和编号一起移除，支持混在长段落或被多个行内标签拆开的写法，同段其他商品文字保留。物流时效、运费、清关、追踪、预购、退换退款、支付 FAQ、隐私安全政策及来源店铺联系方式按整段删除。政策标题后的正文即使没有关键词，也删除到下一个同级或更高的普通标题；明确的商品详情、材质、尺码表等标题可在任意层级恢复商品内容，独立容器内的删除不延伸到容器外。促销与商品信息同处一个 `<p>`、以 `<br>` 分隔时，先按换行拆段，再删除促销部分；含邮箱的段落仍整体删除。
+来源货号与店铺政策由 `common/description_policy.py` 继续清理：`Product ID` 后的 10 位大写字母数字、`SPU` 与 `Article number` 的标签和编号一起移除，支持混在长段落或被多个行内标签拆开的写法，同段其他商品文字保留。`Source Type`、`Cross-border`、`Main Downstream Sales Regions`、`Brand` 和 `Own Brand Available for Authorization` 等来源元数据仅在行首字段标签形式出现时按行删除，避免误删普通商品文案。物流时效、运费、清关、追踪、预购、退换退款、支付 FAQ、隐私安全政策及来源店铺联系方式按整段删除。政策标题后的正文即使没有关键词，也删除到下一个同级或更高的普通标题；明确的商品详情、材质、尺码表等标题可在任意层级恢复商品内容，独立容器内的删除不延伸到容器外。促销与商品信息同处一个 `<p>`、以 `<br>` 分隔时，先按换行拆段，再删除促销部分；含邮箱的段落仍整体删除。
 
-零残留清单保存在 `DESCRIPTION_KEYWORDS`，不区分大小写，按子串匹配，短语兼容空白和行内标签拆分。`scan_description_keywords()` 同时扫描 HTML（包括保留的图片地址）和合并后的正文，返回全部 48 项计数；图片地址命中时删除图片。`article` 容器会去掉标签并保留商品正文，避免标签名本身触发 `Article` 残留。图片和表格的保留开关不会绕过这些规则。续跑阶段二会对已有汇总记录同样应用新规则；已有阶段三或后续导出需重新生成。
+零残留清单保存在 `DESCRIPTION_KEYWORDS`，不区分大小写，按子串匹配，短语兼容空白和行内标签拆分。`scan_description_keywords()` 同时扫描 HTML（包括保留的图片地址）和合并后的正文，返回全部 53 项计数；图片地址命中时删除图片。`article` 容器会去掉标签并保留商品正文，避免标签名本身触发 `Article` 残留。图片和表格的保留开关不会绕过这些规则。续跑阶段二会对已有汇总记录同样应用新规则；已有阶段三或后续导出需重新生成。
 
 原始 HTML 在删除链接前先检查邮箱和外站地址：任意含邮箱的段落、列出的来源站点域名、Facebook / Instagram / YouTube / TikTok / Twitter / Pinterest 引流入口都删除，邮箱只在 `mailto:` 地址中时也生效。周年促销、感谢光临、Happy Shopping、Add to Cart、限价和顾客背书等店铺话术，以及 See more、Fit Finder、How to choose your size、Size guide help you 等导航也删除；实际商品尺码表和尺码数值继续按表格开关处理。
 
@@ -270,7 +270,7 @@ SKU 由商品 md5 确定性派生（子变体 5-5-5、父级 SKU+8位数字）�
 
 - `constants.py` — 跨进程共享常量：阶段号→名称映射（`NAMES` / `PAGE_NAMES`）、状态文案（`STATUS`）、事件行前缀（`PREFIX = '@@CRAWLER_EVENT@@'`）、固定代理（`PROXY_SERVER = 'http://127.0.0.1:7897'`）。
 - `project_paths.py` — 推断默认项目目录，优先级：`ANGLAN_PROJECT_DIR` 环境变量 → 上次仍存在的项目 → 仓库 `ANG_OUTPUT_XLSX` → 仓库根。
-- `url_utils.py` — URL 处理：`normalize_url_dashes`（各种 Unicode 破折号及其百分号编码统一成 `-`）、`normalize_request_url`（路径/查询/锚点按 UTF-8 百分号编码，保留已有转义与分隔符）。
+- `url_utils.py` — URL 处理：`normalize_url_dashes`（各种 Unicode 破折号及其百分号编码统一成 `-`）、`normalize_request_url`（路径/查询/锚点按 UTF-8 百分号编码，保留已有转义与分隔符）、`detect_domain_from_filename`（从 WP CSV 文件名识别域名）。
 - `user_settings.py` — 读写本机 `user_settings.json`（`load_user_settings` / `save_user_settings`），读失败回退空字典、写失败静默忽略，绝不让 GUI 因配置文件崩溃。
 - `__init__.py` — 包说明（app 包不依赖 tkinter，阶段子进程可安全 import）。
 
@@ -279,7 +279,7 @@ SKU 由商品 md5 确定性派生（子变体 5-5-5、父级 SKU+8位数字）�
 - `product_model.py` — 核心数据对象。`Product` / `OptionDimension` dataclass；定义九个必需字段 + 五个可选字段；`__post_init__` 完成全部幂等清洗；提供 `to_dict` / `from_dict`（含 strict 校验）、`apply_policy`（keep→remove 降级重洗）、颜色/尺码维度名归一（`canonical_option_name` 等）。
 - `option_values.py` — 颜色/尺码取值清洗：删除 `\` 与 `&`、保序去重；尺码基础清洗 `_clean_size_value`（去括号/数字区间后缀、`L/10`→`L`、国家尺码转换 US/UK/AUS/FR/ITY、加宽码 1X~4X、One Size 统一）；`clean_product_option_values` 兼容汇总与原始 Shopify 两种结构。
 - `description_html.py` — 商品描述 HTML 清洗：手写 `HTMLParser` 删除链接/视频/脚本/表格等容器与 SKU、`Made in` 句，剥离标签属性、丢弃非 BMP 字符；`keep_images` 仅保留 `<img src>`、`keep_tables` 保留表格结构与 colspan/rowspan；随后统一调用货号与政策清理。
-- `description_policy.py` — 跨行内标签移除来源货号，按段落和标题范围删除政策、联系方式、引流和店铺话术；识别纯政策页、合并重复段落，并提供 48 项关键词残留扫描。
+- `description_policy.py` — 跨行内标签移除来源货号，按段落和标题范围删除政策、联系方式、引流和店铺话术；识别纯政策页、合并重复段落，并提供 53 项关键词残留扫描。
 - `product_text.py` — 标题与分类名清洗：`clean_product_title`（去表情/标点/符号，保留各语言文字数字）、`clean_category_name`（连字符换空格）。
 - `price_fallback.py` — 售价/划线价互补：`fill_missing_prices`，任一缺失/为零时用另一价格填，都缺失则空串。
 - `styles_codec.py` — 款式串对称编解码：`escape`/`unescape`（转义 `\&#@`）、`split`（只切未转义分隔符）、`encode_segment`/`decode_segment`（`值&名值$售价$划线价@图` 段）、`partition_image`（拆出图片）。
@@ -355,7 +355,7 @@ SKU 由商品 md5 确定性派生（子变体 5-5-5、父级 SKU+8位数字）�
 
 ### tests/
 
-- `test_description_html.py` — 描述清洗回归：货号、政策、邮箱链接、外站及社媒、话术导航、纯政策页、重复块、48 项零残留、图片/表格开关、旧记录清洗与重复清洗稳定性。运行：`python -B -m unittest discover -s "Json Crawler system/tests"`。
+- `test_description_html.py` — 描述清洗回归：货号、政策、邮箱链接、外站及社媒、话术导航、纯政策页、重复块、53 项零残留、图片/表格开关、旧记录清洗与重复清洗稳定性。运行：`python -B -m unittest discover -s "Json Crawler system/tests"`。
 - `test_stage_04_1_image_downloader.py` — 图片下载器单测：URL 过滤去重、成功改写/失败保留、failed_skus 清单（用 mock 替代 requests 与 PIL）。
 
 阶段目录与职责：

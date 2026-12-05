@@ -2,6 +2,7 @@
 # 采集到的链接里常混进各种 Unicode 破折号及其百分号编码形式，
 # 导致同一商品被判成两条链接；将这些横杠变体统一成 "-"。
 import re
+from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
 # 收录需要归一的破折号/连字符变体（U+2010 起至全角 U+FF0D 等一批 Unicode 字符），新增变体只改这里
@@ -14,6 +15,20 @@ _DASH_TRANSLATION = str.maketrans({char: "-" for char in _DASHES})
 _ENCODED_DASHES = re.compile(
     "|".join(re.escape(quote(char, safe="")) for char in _DASHES), re.IGNORECASE,
 )
+_DOMAIN_LABEL = r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*"
+_DOMAIN_IN_FILENAME = re.compile(
+    _DOMAIN_LABEL
+    + r"(?:\." + _DOMAIN_LABEL + r")*\.[a-zA-Z]{2,}(?![a-zA-Z0-9-])"
+)
+
+
+def detect_domain_from_filename(path):
+    """从 WP 导出 CSV 文件名识别域名（兼容 wp- 前缀和多级域名）。"""
+    stem = Path(path).stem
+    if stem.lower().startswith("wp-"):
+        stem = stem[3:]
+    match = _DOMAIN_IN_FILENAME.search(stem)
+    return match.group(0).lower() if match else ""
 
 
 def normalize_url_dashes(url):

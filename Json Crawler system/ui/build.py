@@ -93,6 +93,7 @@ class CrawlerBuild:
                     self.split_mode, self.split_parts, self.split_price_col, self.split_overwrite,
                     self.image_csv, self.image_wp_site, self.image_workers):
             var.trace_add('write', lambda *_: self.on_setting_changed())
+        self.image_csv.trace_add('write', self.sync_image_wp_site)
         self.refresh_paths()               # 初次同步一次路径相关显示状态
         self.show(1)                       # 默认停在阶段 01 链接采集页
         # 拦截系统关闭按钮：不直接销毁，先让 close() 判断子进程是否在保存。
