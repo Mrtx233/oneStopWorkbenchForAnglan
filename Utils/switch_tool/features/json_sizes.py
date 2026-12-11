@@ -98,7 +98,7 @@ def apply_sizes(records, sizes, add_missing=True, adaptive=False):
 
     固定模式（adaptive=False）：所有商品统一改成 sizes。
     自适应模式（adaptive=True）：每个商品按自身现有 Size 个数 N，套用
-    SIZE_PRESETS[N]；N 不在预设表（如超过 9 码）时保留原值。
+    SIZE_PRESETS[N]；N 不在预设表（如超过 13 码）时保留原值。
 
     已有 Size 的替换原值（位置不变，保留同一对象中的其他字段），
     没有的追加到 options 末尾；add_missing=False 时完全保留没有 Size 的商品。

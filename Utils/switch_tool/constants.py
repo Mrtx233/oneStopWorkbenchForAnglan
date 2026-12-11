@@ -58,4 +58,8 @@ SIZE_FALLBACK_PRESETS = {
     7: ["XS", "S", "M", "L", "XL", "2XL", "3XL"],
     8: ["XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL"],
     9: ["XXS", "XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL"],
+    10: ["XXS", "XS", "S", "M", "L", "XL", "XXL", "3XL", "4XL", "1X"],
+    11: ["XXS", "XS", "S", "M", "L", "XL", "XXL", "3XL", "4XL", "1X", "2X"],
+    12: ["XXS", "XS", "S", "M", "L", "XL", "XXL", "3XL", "4XL", "1X", "2X", "3X"],
+    13: ["XXS", "XS", "S", "M", "L", "XL", "XXL", "3XL", "4XL", "1X", "2X", "3X", "4X"],
 }

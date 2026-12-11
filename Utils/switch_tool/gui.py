@@ -480,16 +480,6 @@ class SwitchToolGui:
         content.pack(fill="x", expand=False)
         content.columnconfigure(1, weight=1)
 
-        ttk.Label(
-            content,
-            text=("按 styles1 精简 src_links 列：\n"
-                  "已被 styles1 引用的图片会全部保留。未引用的图片只保留开头指定张数。\n"
-                  "精简结果写回源文件的 src_links 列。"),
-            font=("Microsoft YaHei UI", 10),
-            foreground=MUTED, wraplength=480,
-            justify="left",
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 15))
-
         ttk.Label(content, text="输入文件或目录").grid(
             row=1, column=0, sticky="w", padx=(0, 12), pady=6)
         ttk.Entry(content, textvariable=self.slim_path_var).grid(
@@ -583,7 +573,7 @@ class SwitchToolGui:
         presets = ttk.Frame(content)
         presets.grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 10))
         ttk.Label(presets, text="预设数量").pack(side="left", padx=(0, 10))
-        ttk.Spinbox(presets, from_=2, to=9, width=5, textvariable=self.size_count_var).pack(side="left")
+        ttk.Spinbox(presets, from_=2, to=13, width=5, textvariable=self.size_count_var).pack(side="left")
         ttk.Label(presets, text="自定义为空时使用").pack(side="left", padx=(10, 0))
         ttk.Label(content, text="自定义尺码（可选）").grid(
             row=5, column=0, columnspan=3, sticky="w", pady=(0, 6))
@@ -644,18 +634,18 @@ class SwitchToolGui:
         sizes = self._size_values()
         if adaptive:
             self.size_preview.configure(
-                text="自适应模式：按各商品自身 Size 个数套标准序列（2–9 码，超过 9 码保留原值）",
+                text="自适应模式：按各商品自身 Size 个数套标准序列（2–13 码，超过 13 码保留原值）",
                 foreground=PRIMARY,
             )
         elif sizes:
             self.size_preview.configure(
                 text=(f"将写入 {len(sizes)} 个尺码：{' / '.join(sizes)}" if sizes
-                      else "请填写有效数量（预设支持 2–9 码），或填写自定义列表"),
+                      else "请填写有效数量（预设支持 2–13 码），或填写自定义列表"),
                 foreground=PRIMARY if sizes else ERROR,
             )
         else:
             self.size_preview.configure(
-                text="请填写有效数量（预设支持 2–9 码），或填写自定义列表",
+                text="请填写有效数量（预设支持 2–13 码），或填写自定义列表",
                 foreground=ERROR,
             )
         self._update_size_apply_state()
