@@ -17,7 +17,10 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Union
 
 from common.description_html import clean_body_html
-from common.option_values import clean_product_option_values
+from common.option_values import (
+    COLOR_NAMES, SIZE_NAMES, canonical_option_name, clean_product_option_values,
+    is_color_name, is_size_name,
+)
 from common.price_fallback import fill_missing_prices
 from common.product_text import clean_category_name, clean_product_title
 from url_utils import normalize_request_url
@@ -37,32 +40,11 @@ SIZE_MODES = ("standard", "original")
 DESCRIPTION_IMAGE_MODES = ("keep", "remove")
 DESCRIPTION_TABLE_MODES = ("keep", "remove")
 
-COLOR_NAMES = {"color", "colour", "colors", "colours", "颜色"}
-SIZE_NAMES = {"size", "sizes", "尺寸"}
+# 维度名识别与取值清洗共用 common.option_values，导入名保持兼容。
 
 
 class ProductDataError(ValueError):
     """商品记录结构不合法，无法构造商品对象。"""
-
-
-def is_color_name(name) -> bool:
-    # 颜色维度判定：忽略大小写与首尾空白，兼容英文复数、英式拼写和中文名称。
-    return str(name or "").strip().casefold() in COLOR_NAMES
-
-
-def is_size_name(name) -> bool:
-    # 尺码维度判定：兼容英文复数和中文名称。
-    return str(name or "").strip().casefold() in SIZE_NAMES
-
-
-def canonical_option_name(name) -> str:
-    # 维度名归一：数量与明细必须共用同一名称，否则会出现“有数量没明细”
-    text = str(name or "").strip()
-    if is_color_name(text):
-        return "Color"
-    if is_size_name(text):
-        return "Size"
-    return text
 
 
 def _as_text(value) -> str:

@@ -14,7 +14,7 @@ SIZE_NAMES = getattr(product_parser, "SIZE_NAMES", {"size", "sizes", "尺寸"})
 
 # 把用户勾选的选项名归一成小写集合，并补全颜色/尺码的各种写法。
 def expand_selected_names(selected_options):
-    selected = {str(name).strip().casefold() for name in (selected_options or [])}
+    selected = {product_parser.canonical_option_name(name).casefold() for name in (selected_options or [])}
     # 勾了任一别名就等于勾了该维度的全部写法。
     if selected & COLOR_NAMES:
         selected |= COLOR_NAMES
@@ -28,10 +28,11 @@ def select_option_names(selected_options, observed_names, include_other=False):
     selected = list(selected_options)
     if include_other:
         primary = COLOR_NAMES | SIZE_NAMES
-        chosen = {str(name).strip().casefold() for name in selected}
+        chosen = {product_parser.canonical_option_name(name).casefold() for name in selected}
         for name in observed_names:
-            key = str(name).strip().casefold()
-            output_name = 'Style' if key == 'type' else name
+            canonical = product_parser.canonical_option_name(name)
+            key = canonical.casefold()
+            output_name = 'Style' if key == 'type' else canonical
             output_key = output_name.casefold()
             if output_key and output_key not in primary and output_key not in chosen:
                 selected.append(output_name)

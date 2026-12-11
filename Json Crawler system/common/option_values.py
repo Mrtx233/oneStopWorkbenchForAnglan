@@ -2,11 +2,35 @@
 import re
 
 
-def _dimension(name):
-    text = str(name or '').strip().casefold()
-    if text in {'color', 'colour', 'colors', 'colours', '颜色'}:
+COLOR_NAMES = {"color", "colour", "colors", "colours", "颜色"}
+SIZE_NAMES = {"size", "sizes", "尺寸"}
+COLOR_NAME_PATTERN = re.compile(r'colou?rs?|颜色', re.IGNORECASE)
+SIZE_NAME_PATTERN = re.compile(r'sizes?|尺寸', re.IGNORECASE)
+
+
+def is_color_name(name):
+    """维度名包含颜色关键词即识别，兼容 products_color 等前后缀写法。"""
+    return COLOR_NAME_PATTERN.search(str(name or '')) is not None
+
+
+def is_size_name(name):
+    """维度名包含尺码关键词即识别，兼容 products_size 等前后缀写法。"""
+    return SIZE_NAME_PATTERN.search(str(name or '')) is not None
+
+
+def canonical_option_name(name):
+    text = str(name or '').strip()
+    if is_color_name(text):
         return 'Color'
-    if text in {'size', 'sizes', '尺寸'}:
+    if is_size_name(text):
+        return 'Size'
+    return text
+
+
+def _dimension(name):
+    if is_color_name(name):
+        return 'Color'
+    if is_size_name(name):
         return 'Size'
     return None
 
