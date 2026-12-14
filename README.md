@@ -47,7 +47,7 @@ oneStopWorkbenchForAnglan 是一组以本地文件为数据交换载体的 Pytho
 - [子项目：WordPress 图片下载器](#子项目wordpress-图片下载器)
 - [子项目：商品数据转换工具](#子项目商品数据转换工具)
 - [子项目：商品颜色识别与复核](#子项目商品颜色识别与复核)
-- [共享模块与数据约定](#共享模块与数据约定)
+- [模块与数据约定](#模块与数据约定)
 - [验证与常见问题](#验证与常见问题)
 - [运行维护与数据恢复](#运行维护与数据恢复)
 - [二次开发与变更影响](#二次开发与变更影响)
@@ -62,7 +62,7 @@ oneStopWorkbenchForAnglan 是一组以本地文件为数据交换载体的 Pytho
 | 商品数据转换工具 | [Utils/switch_tool](Utils/switch_tool/) | 价格库覆盖检查、WP 还原、SKU 维护、CSV 切分、图片链接精简、JSON 尺码调整 | `Utils/switch_tool/switch_gui.py` |
 | 商品颜色识别与复核 | [Utils/Product color recognition](<Utils/Product color recognition/>) | 下载编号图片，以本地规则匹配颜色，浏览器内人工确认并保存 JSON | `download_images.py`、`color_matcher.py` |
 
-另外，`Utils/workbench_ui.py` 和 `Utils/jsonl_store.py` 提供共享界面与数据存储能力。`Anglan_Crawler_Data/` 用于存放本机业务数据，已被 Git 忽略，新检出仓库时可以自行创建。
+三个桌面工具各自在自己的目录中放置一份 `workbench_ui.py`，界面模块彼此独立维护。链接库使用同目录下的 `Utils/Assembly line/jsonl_store.py` 读写数据。`Anglan_Crawler_Data/` 用于存放本机业务数据，已被 Git 忽略，新检出仓库时可以自行创建。
 
 ## 系统架构与模块协作
 
@@ -108,8 +108,8 @@ flowchart TB
 
 | 能力 | 共享关系 | 维护含义 |
 |---|---|---|
-| 桌面工具主题与控件 | 链接库、独立下载器、转换工具共用 `Utils/workbench_ui.py` | 修改公共控件需复核三个窗口 |
-| 链接数据读写 | 链接库使用 `Utils/jsonl_store.py` | 读写保护集中在存储模块 |
+| 桌面工具主题与控件 | 链接库、独立下载器、转换工具各自使用所在目录的 `workbench_ui.py` | 三份代码独立修改，调整后只影响对应工具 |
+| 链接数据读写 | 链接库使用 `Utils/Assembly line/jsonl_store.py` | 读写保护集中在存储模块 |
 | 主工作台商品模型与清洗 | 阶段二和后续阶段使用 `common/` | 字段和清洗语义需沿处理链一致 |
 | 图片下载 | 主工作台和独立下载器分别实现 | 超时、缓存校验、重试和停止语义存在差异 |
 | 价格库 | 主定价库与转换工具检查库分别定义 | 调整其中一份不会同步另一份 |
@@ -235,13 +235,17 @@ oneStopWorkbenchForAnglan/
 ├── Utils/
 │   ├── Assembly line/                   来源网站链接库
 │   │   ├── jsonl_gui.py                 界面、录入与审核操作
+│   │   ├── jsonl_store.py               安全读写 JSONL 链接库
+│   │   ├── workbench_ui.py              链接库界面控件与配色
 │   │   ├── links.jsonl                  界面实际读写的链接数据
 │   │   └── links.csv                    仓库中保留的 CSV 数据文件
 │   ├── Image Downloader/
-│   │   └── Image Downloader.py          独立下载核心与 GUI
+│   │   ├── Image Downloader.py          独立下载核心与 GUI
+│   │   └── workbench_ui.py              图片下载器界面控件与配色
 │   ├── switch_tool/
 │   │   ├── switch_gui.py               启动入口
 │   │   ├── gui.py                      八个功能的统一界面
+│   │   ├── workbench_ui.py              转换工具界面控件与配色
 │   │   ├── constants.py                价格库、列名、默认参数
 │   │   ├── utils.py                    表格、SKU、价格与转义工具
 │   │   ├── theme.py                    主题配置
@@ -253,8 +257,6 @@ oneStopWorkbenchForAnglan/
 │   │   ├── product_data.py             数据校验、路径、原子写与拼图
 │   │   ├── ui/index.html               本地复核页面
 │   │   └── README.md                   颜色工具使用与保存规则
-│   ├── workbench_ui.py                 通用工作台控件与配色
-│   └── jsonl_store.py                  安全读写 JSONL 链接库
 └── Anglan_Crawler_Data/                 本机业务数据目录，可自行创建
 ```
 
@@ -533,7 +535,7 @@ Tops, https://example.com/collections/tops
 
 颜色超过上限时拆成多个独立商品行，每个颜色分组生成稳定的新 `md5`；配套 JSON 与该 CSV 的颜色、图片和身份对应。`styles1` 保存变体属性、两价与图片，过长的款式串会跳过并记入失败清单。
 
-项目沿用“十字段表”称呼，**当前阶段三输出实际为十个业务字段加 `md5`，共 11 列**。字段说明见下方[数据约定](#共享模块与数据约定)。阶段三不执行换汇，表格也不含币种列，生成前需核对阶段二的 `currency`。平台导出最多保留三个选项维度，选择组合时应控制维度数。
+项目沿用“十字段表”称呼，**当前阶段三输出实际为十个业务字段加 `md5`，共 11 列**。字段说明见下方[数据约定](#模块与数据约定)。阶段三不执行换汇，表格也不含币种列，生成前需核对阶段二的 `currency`。平台导出最多保留三个选项维度，选择组合时应控制维度数。
 
 **组合算法。** 先对选项名、选项值及跳过维度做归一，Color 优先排列，再根据勾选列表选择维度，并以笛卡尔积生成组合。组合总数为各维度取值数量的乘积。预览利用惰性迭代只展开前 200 个，完整导出仍需构造实际款式内容。
 
@@ -768,7 +770,7 @@ https://another.example/collections/shoes 鞋类
 | `jsonl_gui.py` | 界面、浏览树、输入解析、去重与审核字段更新 |
 | `links.jsonl` | GUI 固定读写的数据文件，每行一个 JSON 对象 |
 | `links.csv` | 仓库保留的数据文件，当前 GUI 不读取或同步它 |
-| `../jsonl_store.py` | JSONL 读取、损坏行保留、外部改动检测与原子保存 |
+| `jsonl_store.py` | JSONL 读取、损坏行保留、外部改动检测与原子保存 |
 
 记录示意：
 
@@ -1157,16 +1159,18 @@ POST 请求体上限为 1 MiB，主体必须是 JSON 对象；商品和图片索
 | `ui/index.html` | 无需构建的复核前端、颜色译名、筛选、预览和快捷键 |
 | `README.md` | 更详细的识别、复核及文件配套说明 |
 
-## 共享模块与数据约定
+## 模块与数据约定
 
-### Utils 公共模块
+### Utils 模块与链接库存储
 
 | 模块 | 作用与使用方 |
 |---|---|
-| `Utils/workbench_ui.py` | 配色、系统字体选择、`WorkbenchNav` 导航、Tkinter / ttk 控件素材与样式；链接库、独立下载器、转换工具共用 |
-| `Utils/jsonl_store.py` | 保留异常源行的 JSONL 容器、SHA-256 外部改动检测、损坏源文件备份、同目录临时文件与原子替换；链接库使用 |
+| `Utils/Assembly line/workbench_ui.py` | 链接库自己的配色、系统字体选择、`WorkbenchNav` 导航、Tkinter / ttk 控件素材与样式 |
+| `Utils/Image Downloader/workbench_ui.py` | 独立图片下载器自己的配色、字体选择和 Tkinter / ttk 控件素材与样式 |
+| `Utils/switch_tool/workbench_ui.py` | 商品转换工具自己的配色、系统字体选择、`WorkbenchNav` 导航、Tkinter / ttk 控件素材与样式 |
+| `Utils/Assembly line/jsonl_store.py` | 链接库使用的 JSONL 容器，支持保留异常源行、SHA-256 外部改动检测、损坏源文件备份、同目录临时文件与原子替换 |
 
-主工作台另有 `ui/theme.py`、`ui/glass.py` 和 `common/`，颜色平台则使用自身 HTML 界面。移动工具时需连同其导入的公共模块或资源目录一起保留。
+主工作台另有 `ui/theme.py`、`ui/glass.py` 和 `common/`，颜色平台则使用自身 HTML 界面。移动工具时需连同工具目录中的 `workbench_ui.py` 一起保留。
 
 ### 商品 JSON
 
@@ -1363,7 +1367,7 @@ WP CSV 使用 `Type`、`SKU`、`Parent`、`Name`、`Images`、`Sale price`、`Re
 - 调整款式、拆色和表格字段：查看 `03_data_analysis/`，同步核对 `03_1_split/`、`04_price_export/` 的字段读取。
 - 调整主流程定价：查看 `04_price_export/00_pricing_config.py`、`12_match_prices.py`；转换工具的检查价格库另在 `Utils/switch_tool/constants.py`。
 - 调整图片下载：分别核对主工作台 `04_1_image_downloader/20_downloader.py` 与独立 `Image Downloader.py`。
-- 调整桌面工具通用样式：查看 `Utils/workbench_ui.py`；主采集界面的素材与主题在自身 `ui/`。
+- 桌面工具界面样式分别位于三个工具目录中的 `workbench_ui.py`，主采集界面的素材与主题在自身 `ui/`。
 - 调整颜色算法或复核页面：分别查看 `local_color_recognition.py` 与 `ui/index.html`，数据和进度保存逻辑位于 `color_matcher.py`。
 
 ## 运行维护与数据恢复
@@ -1451,11 +1455,11 @@ WP CSV 使用 `Type`、`SKU`、`Parent`、`Name`、`Images`、`Sale price`、`Re
 | 库价、价差或尺码梯度 | `04_price_export/00_pricing_config.py`、`12_match_prices.py` | 低价例外、参考价优先级、审计列、未用价统计 |
 | WP 表头、属性、SKU | `04_price_export/14_export_wp.py` | WP 还原、SKU 检查 / 更新、两份下载器及平台导入 |
 | 图片下载或链接格式 | 集成 `20_downloader.py` 与独立 `Image Downloader.py` | 两套重试、缓存、返回值和 CSV 写入协议 |
-| 来源链接字段与持久化 | `Assembly line/jsonl_gui.py`、`Utils/jsonl_store.py` | 旧行兼容、唯一 ID、损坏行保留、摘要冲突检测 |
+| 来源链接字段与持久化 | `Utils/Assembly line/jsonl_gui.py`、`Utils/Assembly line/jsonl_store.py` | 旧行兼容、唯一 ID、损坏行保留、摘要冲突检测 |
 | 独立转换功能 | `switch_tool/features/` 与 `gui.py` | 对应参数校验、后台执行、输出命名与覆盖行为 |
 | 颜色识别规则 | `local_color_recognition.py` | 近似色、未知色、重复 URL、质量阈值及人工优先 |
 | 颜色状态 / 保存协议 | `color_matcher.py`、`product_data.py` | 旧版进度、源摘要、结果摘要、资源守恒及并发提交 |
-| 公共 GUI 样式 | `Utils/workbench_ui.py` | 链接库、独立下载器、转换工具三个入口 |
+| 桌面 GUI 样式 | `Utils/Assembly line/workbench_ui.py`、`Utils/Image Downloader/workbench_ui.py`、`Utils/switch_tool/workbench_ui.py` | 三个入口各自维护一份，不互相覆盖 |
 
 ### 阶段扩展与动态模块约束
 

@@ -55,7 +55,9 @@ from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+TOOL_DIR = Path(__file__).resolve().parent
+if str(TOOL_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOL_DIR))
 from workbench_ui import (
     FOCUS, INPUT, LINE, MONO_FONTS, SELECTION, SELECTION_FG, SIDE, TEXT,
     apply_workbench_controls, choose_font,

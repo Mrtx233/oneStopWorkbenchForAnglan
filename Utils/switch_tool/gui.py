@@ -14,10 +14,7 @@ from tkinter import BooleanVar, IntVar, StringVar, filedialog, messagebox
 from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
-_UTILS_PATH = str(Path(__file__).resolve().parents[1])
-if _UTILS_PATH not in sys.path:
-    sys.path.insert(0, _UTILS_PATH)
-from workbench_ui import (
+from .workbench_ui import (
     WorkbenchNav, choose_font, MONO_FONTS, apply_workbench_controls, show_stacked_page,
 )
 

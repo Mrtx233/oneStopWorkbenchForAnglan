@@ -7,9 +7,9 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from urllib.parse import urlparse
 
-UTILS_DIR = Path(__file__).resolve().parents[1]
-if str(UTILS_DIR) not in sys.path:
-    sys.path.insert(0, str(UTILS_DIR))
+TOOL_DIR = Path(__file__).resolve().parent
+if str(TOOL_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOL_DIR))
 from workbench_ui import (
     BG, FOCUS, HOVER, INPUT, LINE, MUTED, SELECTION, SELECTION_FG, SIDE, SOFT, SURFACE,
     TEXT, WorkbenchNav, apply_workbench_controls, show_stacked_page,
@@ -17,7 +17,7 @@ from workbench_ui import (
 from jsonl_store import load_records as load_jsonl_records, save_records as save_jsonl_records
 
 
-JSONL_PATH = Path(__file__).parent / "links.jsonl"
+JSONL_PATH = TOOL_DIR / "links.jsonl"
 
 
 # ============================================================
