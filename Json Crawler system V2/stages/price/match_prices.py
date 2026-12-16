@@ -1,4 +1,4 @@
-"""按尺码梯度定价：以采集售价为锚从库价递增取价；无尺码商品保留原价；价差受上限约束。"""
+"""按采集价格、候选窗口和同款价差上限为商品分配库价。"""
 import re
 from collections import Counter
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
@@ -12,6 +12,7 @@ from .styles_utils import parse_styles, to_float
 
 
 def variant_size(option1_name, variant):
+    """从首选项或后续名值对中提取尺码，统一常见别名，找不到时返回空字符串。"""
     values = variant['option_values']
     if str(option1_name).strip().casefold() in ('size', 'sizes'):
         value = values[0] if values else ''
@@ -27,6 +28,7 @@ def variant_size(option1_name, variant):
 
 
 def size_sort_key(size):
+    """生成尺码排序键，依次排列标准字母尺码、数字尺码和其他文本。"""
     standard = ['XXS', 'XS', 'S', 'M', 'L', 'XL']
     if size in standard:
         return (0, standard.index(size))
@@ -39,7 +41,7 @@ def size_sort_key(size):
 
 
 def spread_prices(points, count):
-    """档位不足时：前几个尺码各占一个档位，多余尺码复用最后一个档位（如 1 2 3 3 3）。"""
+    """按尺码数截取价格档位，档位不足时重复最后一档，无可用档位时返回空列表。"""
     if not points or count <= 0:
         return []
     if len(points) >= count:
@@ -48,11 +50,7 @@ def spread_prices(points, count):
 
 
 def row_original(row):
-    """参考价以采集划线价（原价）为准，缺失时用采集售价。
-
-    两个调用点传入的都是 {'采集售价': …, '采集划线价': …}，而这两列在 run() 开头
-    由 source_data 无条件补齐，所以这里只认这一组列名，不再回退到 price1/price2。
-    """
+    """优先取正数采集划线价作为参考价，其次取正数采集售价，两者均无效时返回 None。"""
     for name in ('采集划线价', '采集售价'):
         value = to_float(row.get(name))
         if value is not None and value > 0:
@@ -61,10 +59,12 @@ def row_original(row):
 
 
 def cents(value):
+    """将金额按四舍五入换算为整数分。"""
     return int((Decimal(str(value)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
 
 
 def _library():
+    """校验价格库并返回按分去重的升序价格列表，遇到无效金额或空库时抛出 ValueError。"""
     values = set()
     for raw in price_library_sorted:
         value = to_float(raw)
@@ -78,7 +78,7 @@ def _library():
 
 
 def _variants(raw):
-    """标准变体、无选项内嵌价格和空款式；有内容但无法解析时不抹掉属性。"""
+    """解析款式名和变体，兼容仅含价格的旧格式，为空款式提供一个无选项的占位变体。"""
     if pd.isna(raw) or str(raw).strip() == '':
         return '', [{'option_values': [], 'price1': None, 'price2': None, 'image': '', 'raw': ''}]
     text = str(raw).strip()
@@ -88,6 +88,14 @@ def _variants(raw):
 
 
 def run(data, output_path, stop=None, rules=None, source_data=None):
+    """在副本中定价并写出匹配表，返回该表和已用价格集合，金额单位与输入表一致。
+
+    source_data 按行提供采集价格和款式，行数须与 data 一致。售价低于 8.99 的商品优先循环取价，
+    同一商品的变体共用一价。其余商品按参考价降序处理，售价低于划线价五折时保留原价并登记已用售价。
+
+    在窗口和价差上限内，无尺码商品取最低可用价。有尺码时按尺码顺序分配，档位有余则跳过最低档，
+    档位不足则重复最后一档。没有可用档位时采用参考价。收到停止请求后仍写出含未处理行的整张表。
+    """
     rules = rules or _pricing.resolve_rules()
     max_ratio = rules.max_ratio
     lower = rules.window_lower
@@ -111,11 +119,11 @@ def run(data, output_path, stop=None, rules=None, source_data=None):
     used_prices = set()
 
     def log_result(idx, row, status, reason):
+        """累计对应定价状态的商品数，并打印源表行号、商品名和定价原因。"""
         counts[status] += 1
         print(f'定价行 {idx + 2} | {row.get("name", "")} | {status} | {reason}', flush=True)
 
-    # 低价预处理：采集售价低于 8.99 的商品不参与匹配，按售价从低到高循环取 8.99～19.99 库价，
-    # 同一商品全部变体（含颜色）同价。赋的新价作为商品原价（Regular），不设划线折扣（Sale 空）。
+    # 低价商品按采集售价升序循环使用 8.99～19.99 的库价，导出时不设促销价。
     low_library = [price for price in library if 899 <= price <= 1999]
     if not low_library:
         raise ValueError('价格库没有 8.99～19.99 范围内的可用价格')
@@ -146,12 +154,8 @@ def run(data, output_path, stop=None, rules=None, source_data=None):
         used_prices.add(cents(price))
         log_result(idx, row, '低价', f'采集售价低于 8.99，按售价升序赋值 {price:.2f} 为原价，无划线折扣')
 
-    # ── 统一窗口匹配 ──────────────────────────────────────────────────
-    # 候选范围 = 划线价 × [窗口下界, 窗口上界]，剔除已用库价（含低价预处理占用的），
-    # 按尺码从未用最小库价递增取价；库价全局唯一不重复。
-    # 匹配顺序：按参考价（原价）从大到小，原价高的商品先匹配、先占用重叠区间的库价。
-    # 参考价缺失的行排在最后（用 None 兜底，内部再按原逻辑判「未匹配」）。
     def _ref_of(i):
+        """按行索引读取采集时的两种价格，返回用于安排匹配顺序的参考价。"""
         return row_original({'采集售价': df.at[i, '采集售价'], '采集划线价': df.at[i, '采集划线价']})
 
     ordered_indices = sorted(
@@ -172,7 +176,6 @@ def run(data, output_path, stop=None, rules=None, source_data=None):
         compare_orig = to_float(row['采集划线价'])
         if (sale_orig is not None and compare_orig is not None and
                 compare_orig > 0 and sale_orig < compare_orig * 0.5):
-            # 保持原样：商品仍以采集售价销售，该售价也算「已被使用」
             used_prices.add(cents(sale_orig))
             log_result(idx, row, '未匹配', '售价低于划线价五折，保持原样不匹配')
             continue
@@ -181,28 +184,20 @@ def run(data, output_path, stop=None, rules=None, source_data=None):
             continue
         sizes = sorted({variant_size(name, v) for v in variants}, key=size_sort_key)
         has_size = any(str(size).strip() for size in sizes)
-        # 候选库价：落在 [参考价 × 下界, 参考价 × 上界] 且未被其他商品使用的档位（整数分）
         lower_cents = int((Decimal(str(reference)) * lower * 100).to_integral_value(rounding=ROUND_HALF_UP))
         upper_cents = int((Decimal(str(reference)) * upper * 100).to_integral_value(rounding=ROUND_HALF_UP))
         candidates = [p for p in library
                       if lower_cents <= p <= upper_cents and p not in used_prices]
         # 同款总价差上限：候选集整体须满足 最高 ≤ 最低 × max_ratio，超出的高端档位剔除。
-        # 锚定最低价而非最高价，与下面「从窗口低端取档」的既有策略一致；
-        # resolve_rules 保证 spread ≥ 0 即 max_ratio ≥ 1，故 candidates[0] 自身必然保留，
-        # 收窄不会把候选清空，「窗口内无未用库价」的判定仍只由全局去重触发。
         if candidates:
             cap_cents = int((Decimal(candidates[0]) * max_ratio).to_integral_value(rounding=ROUND_DOWN))
             trimmed = [p for p in candidates if p <= cap_cents]
-            # 只有收窄后剩余档位不多于尺码数时才影响选档：候选比尺码多时，
-            # 下面取的是窗口最低端那一段，剔掉高端对本行结果没有任何影响，不值得记日志。
             if len(trimmed) != len(candidates) and len(trimmed) <= len(sizes):
                 print(f'定价行 {idx + 2} | 价差上限 {rules.spread_percent}%：候选 {len(candidates)} 档'
                       f'收窄为 {len(trimmed)} 档（剔除 > {cap_cents / 100:.2f}），档数因此减少', flush=True)
             candidates = trimmed
         if not has_size:
-            # 无尺码：取窗口内最小的未用库价（单一价，不递增）
             if not candidates:
-                # 窗口内没有未用库价，保持原价
                 df.at[idx, 'price1'] = reference
                 df.at[idx, 'price2'] = reference
                 segments = [styles_codec.escape(name)]
@@ -227,9 +222,7 @@ def run(data, output_path, stop=None, rules=None, source_data=None):
             log_result(idx, row, '原价',
                        f'无尺码，划线价 {reference:.2f} 窗口内取未用库价 {price:.2f}')
             continue
-        # 有尺码：窗口内的未用库价按尺码递增取（梯度），不足时复用最后一个档位
         if not candidates:
-            # 窗口内没有未用库价，保持原价（Regular=参考价，Sale 空）
             df.at[idx, 'price1'] = reference
             df.at[idx, 'price2'] = reference
             segments = [styles_codec.escape(name)]
@@ -242,8 +235,6 @@ def run(data, output_path, stop=None, rules=None, source_data=None):
                        f'窗口内无未用库价，保持 Regular={reference:.2f}、Sale 空')
             continue
         points = [p / 100 for p in candidates]
-        # 候选库价多于尺码时，跳过最小的一个档位、从第二个开始取（整体右移一位）；
-        # 尺码数不少于候选数时保持原样，从第一个库价开始取。
         if len(points) > len(sizes):
             points = points[1:len(sizes) + 1]
         elif len(sizes) > len(points):
@@ -268,5 +259,4 @@ def run(data, output_path, stop=None, rules=None, source_data=None):
           f'低价 {counts["低价"]}，已匹配 {counts["已匹配"]}，保留原价 {counts["原价"]}，'
           f'未匹配 {counts["未匹配"]}；分配库价 {len(used_prices)}/{len(library)}；'
           f'已保存 {output_path}', flush=True)
-    # 返回给下游（13 未用价、16 导出核对）的 used_prices 用「元」的 float，与其 _cents 口径一致。
     return df, {p / 100 for p in used_prices}

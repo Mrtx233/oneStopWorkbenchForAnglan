@@ -24,13 +24,11 @@ price_library = [
     125, 129, 135, 145, 155, 169, 179, 189, 199, 209, 219, 229, 239, 259, 299,
     319, 349, 369, 399, 459, 499, 519, 599,
 ]
-# 升序副本：匹配时按距离原价就近取价，需要有序池
 price_library_sorted = sorted(price_library)
 
 DEFAULT_SPREAD_PERCENT = 30
 
 # 候选窗口：以采集划线价（原价）为参考价，候选库价范围 = 参考价 × [下界, 上界]。
-# 默认 ±25%（0.75～1.25），与 02价格排序 的全局去重窗口一致。
 DEFAULT_WINDOW_LOWER = Decimal('0.75')
 DEFAULT_WINDOW_UPPER = Decimal('1.25')
 
@@ -43,15 +41,12 @@ class PriceRules:
 
     @property
     def max_ratio(self):
+        """将同款价差百分比转换为最高价与最低价的比值上限。"""
         return Decimal('1') + self.spread_percent / 100
 
 
 def resolve_rules(spread_percent=None, window_lower=None, window_upper=None):
-    """工作台与脚本共用校验。
-
-    spread_percent：同款最高价/最低价 ≤ 1 + 百分比/100（默认 30）。
-    window_lower / window_upper：候选窗口系数，候选库价 = 参考价 × [lower, upper]（默认 0.75～1.25）。
-    """
+    """补齐默认值并生成定价规则。价差须在 0～100 之间，窗口上下界须为有限正数且下界不超过上界。"""
     try:
         spread = Decimal(str(DEFAULT_SPREAD_PERCENT if spread_percent is None else spread_percent))
     except (InvalidOperation, ValueError):

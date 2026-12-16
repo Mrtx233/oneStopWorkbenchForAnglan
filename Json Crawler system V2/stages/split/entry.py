@@ -1,23 +1,11 @@
-"""阶段 03 切分入口：对阶段三产出的十字段表 CSV 做两种切分，并同步切分对应 JSON。
-
-输入自动取自当前项目的 CSV/ 目录下的 <域名>_style.csv，
-无需用户手动选择文件。切分模式由 settings['split_mode'] 决定：
-  - parts：按 title 分组、按价格排序后，按「商品块(md5)」轮询均分成 N 份（settings['split_parts']）
-  - each ：每个不同的 title 值独立写成一个文件
-
-切分 CSV 后，按各份 CSV 的 md5 集合从配套的 <域名>_style.json 筛出对应商品对象；
-历史文件没有配套 JSON 时，兼容读取 Json/Data Analysis/<域名>.json。
-颜色拆分后的独立商品各有新 md5，可以分配到不同文件。
-
-复用工作台事件协议：progress 上报进度、artifact 上报产物、result 上报结果。
-"""
+"""阶段 03.1 的款式表和配套商品记录切分入口。"""
 from pathlib import Path
 
 from . import config, splitter
 
 
 def _collect_style_csvs(csv_dir):
-    """扫描 CSV 目录第一层的 <域名>_style.csv，排除合并表、隐藏文件与锁文件。"""
+    """按文件名排序返回目录首层的 _style.csv 文件，跳过隐藏文件和锁文件。"""
     if not csv_dir.is_dir():
         return []
     files = []
@@ -34,7 +22,7 @@ def _collect_style_csvs(csv_dir):
 
 
 def _domain_from_style_csv(csv_path):
-    """从 <域名>_style.csv 反推域名（去掉 _style 后缀）。"""
+    """去掉扩展名和末尾的 _style，得到用于查找旧版商品汇总的域名。"""
     stem = csv_path.stem
     if stem.endswith('_style'):
         return stem[:-len('_style')]
@@ -42,6 +30,12 @@ def _domain_from_style_csv(csv_path):
 
 
 def run(settings, stop, emit):
+    """按指定份数或分类拆分款式表，上报各份文件并按商品 MD5 同步切分 JSON。
+
+    配套 JSON 缺失时查找旧版汇总，两者都缺失时只切分 CSV。JSON 同步失败会保留已写出的 CSV。
+    处理下一张表前检测到停止信号时返回 None。完成后返回 success 或 partial，
+    没有任何表切分成功时抛出 RuntimeError。
+    """
     project = Path(settings['project'])
     csv_dir = project / 'CSV'
     analysis_dir = project / 'Json' / 'Data Analysis'
@@ -85,7 +79,6 @@ def run(settings, stop, emit):
             for out in stat['outputs']:
                 emit('artifact', path=str(out), text='切分产物')
 
-            # 同步切分对应 JSON：按各份 CSV 的 md5 集合筛商品对象。
             domain = _domain_from_style_csv(path)
             json_path = path.with_suffix('.json')
             if not json_path.is_file():

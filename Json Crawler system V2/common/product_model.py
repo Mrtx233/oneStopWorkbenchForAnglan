@@ -1,17 +1,4 @@
-"""商品数据对象：阶段二采集结果的结构化定义、校验与规范化。
-
-一个 Product 实例对应汇总 JSON 里的一行（一个商品）。字段与落盘契约保持一致：
-- 九个必需字段：url / title / fennei / body_html / price / compare_at_price /
-  images / option_counts / options
-- 五个可选字段：currency / size_mode / description_image_mode / description_table_mode / md5
-
-序列化规则与旧版字典完全兼容：可选字段为空时不写键，其余键顺序不变，
-因此阶段三读取汇总 JSON 时无需改动。
-
-清洗只有一份实现：构造（__post_init__）即完成全部幂等清洗，
-构造出来的对象即是清洗后的状态，调用方无需（也不应）再跑一遍规则。
-外部「保留描述图片 / 保留表格」策略由 apply_policy() 施加（只做 keep → remove 的降级重洗）。
-"""
+"""定义商品汇总记录和选项维度，统一处理采集、续采及分析时的字段清洗与校验。"""
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Union
@@ -25,12 +12,10 @@ from common.price_fallback import fill_missing_prices
 from common.product_text import clean_category_name, clean_product_title
 from app.url_utils import normalize_request_url
 
-# 汇总行的九个必需字段（顺序即落盘顺序）
 REQUIRED_FIELDS = (
     "url", "title", "fennei", "body_html", "price", "compare_at_price",
     "images", "option_counts", "options",
 )
-# 价格允许缺失，落盘前由 fill_missing_prices 互补
 CORE_REQUIRED_FIELDS = tuple(name for name in REQUIRED_FIELDS
                              if name not in ("price", "compare_at_price"))
 OPTIONAL_FIELDS = ("currency", "size_mode", "description_image_mode", "description_table_mode", "md5")
@@ -40,7 +25,6 @@ SIZE_MODES = ("standard", "original")
 DESCRIPTION_IMAGE_MODES = ("keep", "remove")
 DESCRIPTION_TABLE_MODES = ("keep", "remove")
 
-# 维度名识别与取值清洗共用 common.option_values，导入名保持兼容。
 
 
 class ProductDataError(ValueError):
@@ -48,11 +32,12 @@ class ProductDataError(ValueError):
 
 
 def _as_text(value) -> str:
-    # 统一转字符串：None 视为空串，数字价格等原样转文本，避免 JSON 里出现字符串/数字混存
+    """将字段值转为文本，None 对应空字符串。"""
     return "" if value is None else str(value)
 
 
 def _as_price(value) -> str:
+    """返回去除首尾空白的价格文本。"""
     return _as_text(value).strip()
 
 
@@ -64,26 +49,27 @@ class OptionDimension:
     values: Union[List, Dict[str, str]] = field(default_factory=list)
 
     def __post_init__(self):
+        """整理维度名称和取值，将单个字符串视为一个选项，保留颜色到图片的映射。"""
         self.name = str(self.name or "").strip()
         if isinstance(self.values, dict):
-            # 颜色图映射：保序、只留字符串键，空图片地址保留（下游允许无图颜色）
             self.values = {_as_text(key): _as_text(image) for key, image in self.values.items()}
         elif isinstance(self.values, str):
-            # 脏数据把单个取值写成字符串时按单元素列表处理，避免被逐字符拆开
             self.values = [self.values]
         else:
             self.values = [_as_text(value) for value in (self.values or [])]
 
     @property
     def count(self) -> int:
+        """返回选项列表的长度或颜色映射中的键数。"""
         return len(self.values)
 
     def to_dict(self) -> Dict[str, Union[List, Dict[str, str]]]:
+        """用维度名作为唯一键，返回包含选项列表或颜色映射的字典。"""
         return {self.name: self.values if isinstance(self.values, dict) else list(self.values)}
 
     @classmethod
     def from_entry(cls, entry) -> "OptionDimension":
-        # 单个 options 条目：正常是 {"Color": {...}} 这种单键字典
+        """用非空字典的第一对键值构造维度，输入不合法时抛出 ProductDataError。"""
         if not isinstance(entry, dict) or not entry:
             raise ProductDataError(f"选项条目必须是单键字典：{entry!r}")
         name = next(iter(entry))
@@ -91,7 +77,7 @@ class OptionDimension:
 
 
 def dimensions_from_options(options) -> List[OptionDimension]:
-    # 把 options 列表还原成维度对象；旧数据里一个条目带多个键时按顺序拆开
+    """按原顺序展开选项字典中的所有维度，跳过非字典条目。"""
     dimensions: List[OptionDimension] = []
     for entry in options or []:
         if not isinstance(entry, dict):
@@ -121,7 +107,10 @@ class Product:
     md5: str = ""
 
     def __post_init__(self):
-        # ---- ① 类型地基：先把字段收成「字符串 / 维度对象 / 整数表」，后续规则只面对干净类型 ----
+        """规范商品字段，清洗选项和描述，互补价格并编码链接。
+
+        清洗后校验链接和模式，校验失败时抛出 ProductDataError。数量表为空时从选项明细推算。
+        """
         self.url = _as_text(self.url)
         self.title = clean_product_title(self.title)
         self.fennei = clean_category_name(self.fennei)
@@ -140,9 +129,6 @@ class Product:
         self.description_table_mode = _as_text(self.description_table_mode).strip() or "remove"
         self.md5 = _as_text(self.md5).strip()
 
-        # ---- ② 幂等清洗：选项取值 → 描述 HTML → 两价互补 → 链接编码 ----
-        # 这一步是「清洗唯一实现」的主体：任何入口构造出来的对象都已是清洗后的状态，
-        # 调用方不需要（也不允许）再跑一遍同样的规则。
         cleaned = clean_product_option_values(self.to_dict())
         self.options = dimensions_from_options(cleaned.get("options") or [])
         self.option_counts = self._normalize_counts(cleaned.get("option_counts") or {})
@@ -156,7 +142,6 @@ class Product:
             cleaned.get("price"), cleaned.get("compare_at_price"))
         self.url = normalize_request_url(cleaned.get("url"))
 
-        # ---- ③ 校验：清洗后再判定，避免把「清洗后为空」当成合法输入 ----
         if not self.url:
             raise ProductDataError("商品 url 不能为空")
         if self.size_mode and self.size_mode not in SIZE_MODES:
@@ -170,7 +155,7 @@ class Product:
 
     @staticmethod
     def _normalize_counts(counts) -> Dict[str, int]:
-        # 数量表统一成 {维度名: 正整数}；无法转成整数的脏值直接丢弃
+        """将维度名转为字符串、数量转为整数，忽略格式不符的计数。"""
         normalized: Dict[str, int] = {}
         if not isinstance(counts, dict):
             return normalized
@@ -182,12 +167,11 @@ class Product:
         return normalized
 
     def derived_option_counts(self) -> Dict[str, int]:
-        # 由选项明细反推数量，供缺 option_counts 的旧数据兜底
+        """按维度名称汇总当前商品的各维度取值数量。"""
         return {dimension.name: dimension.count for dimension in self.options}
 
-    # ---- 序列化 ----
     def to_dict(self) -> Dict[str, object]:
-        # 与旧版字典逐键一致：可选字段为空时不写键
+        """按汇总格式导出商品字段，始终写入描述图片模式，省略默认的表格删除模式。"""
         row: Dict[str, object] = {
             "url": self.url,
             "title": self.title,
@@ -213,11 +197,9 @@ class Product:
     @classmethod
     def from_dict(cls, data, strict: bool = False, *, keep_images: Optional[bool] = None,
                   keep_tables: Optional[bool] = None) -> "Product":
-        """从汇总 JSON 的一行还原商品对象。
+        """从汇总记录创建商品，可在构造前进一步限制描述中的图片和表格。
 
-        strict=True 时执行与续采校验等价的检查：必需键齐全、无未知键、
-        url 为非空字符串、币种为字符串、两个模式字段取值合法。
-        外部策略只允许 keep → remove；在构造前选定模式，描述只清洗一次。
+        严格模式校验核心字段、未知键、链接、币种和模式。价格允许缺失，由构造过程补齐。
         """
         if not isinstance(data, dict):
             raise ProductDataError(f"商品记录必须是字典：{type(data).__name__}")
@@ -242,7 +224,6 @@ class Product:
                     f"未知描述表格模式：{data.get('description_table_mode')}")
         image_mode = _as_text(data.get("description_image_mode", "remove")).strip() or "remove"
         table_mode = _as_text(data.get("description_table_mode", "remove")).strip() or "remove"
-        # 仅对合法的 keep 模式施加降级，非法模式仍由构造校验报错。
         if keep_images is not None and not keep_images and image_mode == "keep":
             image_mode = "remove"
         if keep_tables is not None and not keep_tables and table_mode == "keep":
@@ -264,26 +245,22 @@ class Product:
             md5=data.get("md5", ""),
         )
 
-    # ---- 规范化 ----
     def apply_policy(self, keep_images: Optional[bool] = None,
                      keep_tables: Optional[bool] = None) -> "Product":
-        """施加外部「保留描述图片 / 保留表格」设置；只做 keep → remove 的降级，不可反向恢复。"""
+        """按更严格的图片或表格策略生成新商品。无需移除内容时返回原对象，已删除的内容无法恢复。"""
         data = None
         if keep_images is not None:
             keep = bool(keep_images)
             if keep != (self.description_image_mode == "keep") and not keep:
-                # keep → remove：按删除规则重洗描述，并把模式标记改回 remove
                 if data is None:
                     data = self.to_dict()
                 data["description_image_mode"] = "remove"
         if keep_tables is not None:
             keep = bool(keep_tables)
             if keep != (self.description_table_mode == "keep") and not keep:
-                # keep → remove：按删除规则重洗描述，并把模式标记改回 remove
                 if data is None:
                     data = self.to_dict()
                 data["description_table_mode"] = "remove"
         if data is None:
             return self
-        # 新对象按更新后的模式完成一次清洗，保持原对象不变。
         return Product.from_dict(data)

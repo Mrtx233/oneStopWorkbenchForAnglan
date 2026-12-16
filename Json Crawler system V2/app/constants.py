@@ -7,8 +7,7 @@ NAMES = {1: '链接采集', 2: '商品采集', 3: '数据分析', 4: '价格与�
          5: '切分', 6: '图片下载'}
 PAGE_NAMES = {1: '链接采集', 2: '商品采集', 3: '数据分析',
               4: '价格与导出', 5: '图片下载'}
-# 阶段/任务状态文案：waiting 初始、running 进行中、success/failed/stopped 单次结果，
-# partial 表示容错模式跑完但部分阶段失败（见 controller._run 的收尾逻辑）
+# partial 表示当前阶段有部分任务失败，调度器会保留已完成的产物并结束本轮调度。
 STATUS = {
     'waiting': '待运行', 'running': '运行中', 'success': '已完成',
     'failed': '失败', 'stopped': '已停止', 'partial': '已完成（部分失败）',

@@ -1,5 +1,4 @@
-# ======================== 浏览器工具层 ========================
-# 职责: 封装 DrissionPage Chromium 的创建/关闭，以及在页面上安全执行 JS（带重试与停止检查）。
+"""封装阶段 01 的浏览器启动、页面脚本重试及页面内容读取。"""
 import json
 import time
 
@@ -16,7 +15,7 @@ def create_browser(
     retries=config.BROWSER_START_RETRIES,
     browser_path=None,
 ):
-    # 阶段 01 的浏览器启动：默认值统一从 config 取，实际逻辑委托 common.browser。
+    """创建阶段 01 使用的 Chromium 浏览器，将启动参数和默认值转交公共浏览器工厂。返回浏览器实例；启动失败由工厂抛出异常。"""
     return _create_browser(
         proxy=proxy,
         port_range=port_range,
@@ -28,25 +27,22 @@ def create_browser(
 
 
 def run_js_with_retry(tab, script, default=None, retries=config.JS_DEFAULT_RETRIES, stop_event=None):
-    # 在页面上执行 JS，失败按类型退避重试；返回 default 表示放弃（供上层安全取值）
+    """执行页面脚本，按异常类型选择重试间隔。停止、重试耗尽或结果为 None 时返回默认值。"""
     for attempt in range(retries + 1):
-        if stop_event is not None and stop_event.is_set():  # 停止检查点：已请求停止则立即返回默认值
+        if stop_event is not None and stop_event.is_set():
             return default
         try:
             result = tab.run_js(script)
-            return default if result is None else result  # 空结果统一回落为 default
+            return default if result is None else result
         except ContextLostError:
-            # 页面导航导致执行上下文丢失：短延时后重试，重试用尽返回 default
             if attempt >= retries:
                 return default
             delay = config.JS_CONTEXT_LOST_DELAY
         except Exception as e:
-            # 其他 JS 错误：最后一次才打日志，避免刷屏；重试用尽返回 default
             if attempt >= retries:
                 logger.log(f"  JavaScript 执行失败: {e}")
                 return default
             delay = config.JS_OTHER_ERROR_DELAY
-        # 用 stop_event.wait 代替 sleep，停止时能立刻唤醒返回，不用等满延时
         if stop_event is not None:
             if stop_event.wait(delay):
                 return default
@@ -54,14 +50,15 @@ def run_js_with_retry(tab, script, default=None, retries=config.JS_DEFAULT_RETRI
             time.sleep(delay)
 
 
-def get_outer_html(tab, stop_event=None) -> str:  # 取整页 outerHTML，供正则抽取商品链接
+def get_outer_html(tab, stop_event=None) -> str:
+    """读取当前页面的完整 outerHTML，失败或停止时返回空字符串。"""
     return run_js_with_retry(
         tab, "return document.documentElement.outerHTML;", default="", stop_event=stop_event,
     )
 
 
 def evaluate_xpath(tab, xpath, stop_event=None):
-    # XPath 采集模式：把 XPath 注入浏览器用 document.evaluate 求值，返回文本/href 列表
+    """在浏览器中执行用户 XPath，并提取节点属性、链接或文本。返回候选值列表；XPath 求值错误以带错误标记的字典返回。"""
     return run_js_with_retry(
         tab,
         f"""

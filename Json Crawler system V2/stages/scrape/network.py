@@ -1,5 +1,4 @@
-# ======================== 网络与 URL 层 ========================
-# 构造 Shopify .json 链接、按 JSON URL 去重、抓包取 JSON、识别币种与汇率换算。
+"""处理 Shopify 商品请求、店铺币种识别与美元换算。"""
 import json
 import math
 import os
@@ -14,15 +13,16 @@ from app.url_utils import normalize_request_url, normalize_url_dashes
 from common.atomic_io import replace_file
 
 try:
-    import certifi  # 有 certifi 时用其 CA 根证书校验 HTTPS，规避本机证书链缺失
+    import certifi
 except ImportError:
     certifi = None
 
-_exchange_rates_cache = {}   # 项目缓存路径 → (本地日期, 汇率表)，空表也表示当天已尝试
-_shop_currency_cache = {}    # 店铺 origin→币种缓存，同一店铺只识别一次币种
+_exchange_rates_cache = {}
+_shop_currency_cache = {}
 
 
 def _valid_exchange_rates(rates):
+    """筛选三位 ASCII 字母币种代码和有限正汇率，返回以大写代码为键的汇率表。"""
     if not isinstance(rates, dict):
         return {}
     valid = {}
@@ -40,7 +40,10 @@ def _valid_exchange_rates(rates):
 
 
 def _read_exchange_rates_cache(path, today):
-    # None 表示当天尚无记录。空字典表示当天请求未成功，仍须遵守每日一次限制。
+    """读取当天的美元汇率缓存，缺少当天记录时返回 None。
+
+    当天已有记录但汇率不可用时返回空字典，避免重复请求。
+    """
     try:
         payload = json.loads(path.read_text(encoding='utf-8-sig'))
     except (FileNotFoundError, ValueError):
@@ -53,13 +56,14 @@ def _read_exchange_rates_cache(path, today):
 
 
 def _write_exchange_rates_cache(path, today, status, rates):
+    """将本地日期、请求状态和美元基准汇率原子写入项目缓存。"""
     payload = {'date': today, 'base': 'USD', 'status': status, 'rates': rates}
     text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     replace_file(path, lambda tmp: Path(tmp).write_text(text, encoding='utf-8'), '.tmp')
 
 
 def _lock_exchange_rates(file):
-    # 锁单独的文件，避免原子替换 JSON 时使锁失效。文件句柄关闭时操作系统自动释放锁。
+    """锁定独立文件以免替换汇率缓存时失去互斥保护，关闭文件句柄即可释放锁。"""
     if os.name == 'nt':
         import msvcrt
         file.seek(0)
@@ -70,32 +74,33 @@ def _lock_exchange_rates(file):
 
 
 def to_shopify_json_url(url):
-    # 把商品页 URL 转成 Shopify 的 products/*.json 形式：去掉末尾斜杠后补 .json。
+    """规范化商品页地址并补齐 .json 后缀，去掉尾部斜杠、查询参数和片段以便去重。"""
     parsed = urlparse(normalize_request_url(url))
-    path = parsed.path.rstrip("/")  # 先剥掉尾部斜杠，避免出现 //.json
-    if not path.endswith(".json"):  # 已是 .json 则不重复追加
+    path = parsed.path.rstrip("/")
+    if not path.endswith(".json"):
         path = f"{path}.json"
-    # 丢弃 query/fragment，只保留 scheme+netloc+path，作为去重与抓包的规范键
     return urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
 
 
 def group_targets_by_json_url(targets):
-    # 按规范化后的 JSON URL 去重：同一商品的多个链接只保留一个，返回分组与跳过数。
+    """按商品 JSON 地址去重，返回分组字典和重复条数。
+
+    每组保留首条记录的分类、MD5 和去除查询参数及片段的商品页地址。空链接不参与计数。
+    """
     json_url_groups = {}
     duplicate_product_count = 0
     for title, url, md5 in targets:
         original_url = normalize_request_url(url)
-        if not original_url:  # 归一化后为空的脏链接直接丢弃
+        if not original_url:
             continue
         json_url = to_shopify_json_url(original_url)
-        if json_url in json_url_groups:  # 相同 JSON URL 视为同一商品，累加重复计数后跳过
+        if json_url in json_url_groups:
             duplicate_product_count += 1
             continue
         title_text = str(title).strip() if title is not None else ""
         json_url_groups[json_url] = {
-            "title": title_text,  # 分类标题，后续作为 fennei
-            "md5": str(md5 or "").strip(),  # 阶段 01 生成的 url 的 md5，透传进商品记录
-            # original_url 剥掉 query/fragment，存成干净的规范商品页地址
+            "title": title_text,
+            "md5": str(md5 or "").strip(),
             "original_url": urlunparse(
                 urlparse(original_url)._replace(query="", fragment="")
             ),
@@ -104,25 +109,28 @@ def group_targets_by_json_url(targets):
 
 
 def fetch_json(tab, json_url, stop_event=None):
-    # 用浏览器监听网络包取回 JSON：Shopify 直接 GET .json 可能被拦，故抓真实响应。
+    """监听浏览器访问商品地址时的响应，返回状态码和解析后的 JSON 数据。
+
+    导航后最多等待响应 30 秒，停止或超时返回 (0, None)。仅在状态码为 200 时
+    解析页面正文，必要时再读取 pre 元素。解析失败时保留状态码并返回空数据。
+    """
     request_url = normalize_request_url(json_url)
-    tab.listen.start(request_url)  # 监听和访问共用编码后的 URL，匹配浏览器实际请求
+    tab.listen.start(request_url)
     try:
         tab.get(request_url)
     except Exception as exc:
         print(f"  商品请求异常：{request_url}（{exc}）")
         raise
     packet = None
-    deadline = time.monotonic() + 30  # 最长等 30 秒，防止响应迟迟不来时永久阻塞
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        if stop_event is not None and stop_event.is_set():  # 支持中途停止
+        if stop_event is not None and stop_event.is_set():
             return 0, None
         remaining = deadline - time.monotonic()
-        # 小步轮询等待（0.05~1.0 秒），既能及时响应停止又能留出取包时间
         packet = tab.listen.wait(timeout=min(1.0, max(0.05, remaining)))
         if packet:
             break
-    status = packet.response.status if packet else 0  # 没抓到包按 0（视为失败）处理
+    status = packet.response.status if packet else 0
     if not packet:
         print(f"  未监听到商品 JSON 响应（status=0）：{request_url}")
     elif status != 200:
@@ -130,14 +138,12 @@ def fetch_json(tab, json_url, stop_event=None):
     if status == 200:
         if stop_event is not None and stop_event.is_set():
             return 0, None
-        # 优先取渲染后的纯文本，再退回 textContent，从中解析 JSON
         text = tab.run_js("return document.body.innerText")
         if not text:
             text = tab.run_js("return document.body.textContent")
         try:
             return status, json.loads(text)
         except json.JSONDecodeError:
-            # 浏览器把 JSON 包在 <pre> 里展示时，改从 pre 节点取文本再解析
             pre_text = tab.run_js("return document.querySelector('pre')?.innerText || ''")
             if pre_text:
                 try:
@@ -145,12 +151,12 @@ def fetch_json(tab, json_url, stop_event=None):
                 except json.JSONDecodeError:
                     pass
             print(f"  商品 JSON HTTP 200，但响应内容无法解析：{request_url}")
-            return status, None  # 两处都解析失败，返回 200 但空数据
+            return status, None
     return status, None
 
 
 def shop_origin(url):
-    # 从任意商品 URL 提取店铺根（scheme+netloc），用于拼 /cart.js 识别币种。
+    """提取店铺地址的协议和主机部分（含端口），缺少任一部分时返回空字符串。"""
     parsed = urlparse(normalize_url_dashes(url) or url)
     if not parsed.scheme or not parsed.netloc:
         return ""
@@ -158,15 +164,15 @@ def shop_origin(url):
 
 
 def extract_currency(data):
-    # 从 JSON 数据里尽力抠出 ISO 三位币种码：先看顶层字段，再看各变体的币种字段。
+    """从商品、顶层数据或变体中提取三字母币种代码，返回大写代码或空字符串。"""
     if not isinstance(data, dict):
         return ""
-    product = data.get("product", data)  # cart.js 是顶层，商品 JSON 包在 product 下，兼容两者
+    product = data.get("product", data)
     for key in ("currency", "presentment_currency"):
         value = str(product.get(key) or data.get(key) or "").strip().upper()
-        if len(value) == 3 and value.isalpha():  # 只要合法的三位字母币种码
+        if len(value) == 3 and value.isalpha():
             return value
-    for variant in product.get("variants") or []:  # 顶层没有则遍历变体找价格币种
+    for variant in product.get("variants") or []:
         for key in ("price_currency", "compare_at_price_currency", "currency"):
             value = str(variant.get(key) or "").strip().upper()
             if len(value) == 3 and value.isalpha():
@@ -175,31 +181,32 @@ def extract_currency(data):
 
 
 def detect_shop_currency_http(url):
-    # 用 urllib 直连 /cart.js 识别店铺币种（浏览器方式失败时的兜底），带 origin 级缓存。
+    """请求店铺的 /cart.js 并按店铺根地址缓存币种，识别失败时缓存并返回空字符串。"""
     origin = shop_origin(url)
     if not origin:
         return ""
-    if origin in _shop_currency_cache:  # 命中缓存则不再请求
+    if origin in _shop_currency_cache:
         return _shop_currency_cache[origin]
     currency = ""
     try:
         req = urllib.request.Request(f"{origin}/cart.js", headers={"User-Agent": "Mozilla/5.0"})
         context = ssl.create_default_context()
         if certifi is not None:
-            context.load_verify_locations(cafile=certifi.where())  # 用 certifi 证书链校验
+            context.load_verify_locations(cafile=certifi.where())
         with urllib.request.urlopen(req, timeout=10, context=context) as response:
             currency = extract_currency(json.loads(response.read().decode()))
     except Exception as exc:
         print(f"  识别币种失败: {origin} ({exc})")
-    _shop_currency_cache[origin] = currency  # 无论成功与否都缓存，避免同店反复尝试
+    _shop_currency_cache[origin] = currency
     if currency:
         print(f"  店铺币种: {currency} ({origin})")
     else:
-        print(f"  未识别店铺币种，价格按原样保存 ({origin})")  # 识别不到则价格保留原币种
+        print(f"  未识别店铺币种，价格按原样保存 ({origin})")
     return currency
 
 
 def _request_exchange_rates():
+    """请求美元基准汇率，返回状态不成功、基准不符或没有有效汇率时抛出 ValueError。"""
     req = urllib.request.Request('https://open.er-api.com/v6/latest/USD', headers={'User-Agent': 'Mozilla/5.0'})
     context = ssl.create_default_context()
     if certifi is not None:
@@ -215,7 +222,10 @@ def _request_exchange_rates():
 
 
 def fetch_exchange_rates(project_dir=None):
-    """按所选项目和电脑本地自然日复用汇率，包括当天失败的请求。"""
+    """按项目和本地日期复用内存或磁盘中的美元汇率，获取失败时返回空字典。
+
+    持有文件锁时先写入待完成标记再请求接口，进程中断或请求失败后当天不再重试。
+    """
     path = Path(project_dir or default_project_dir()).absolute() / 'exchange_rates.json'
     today = date.today().isoformat()
     cached = _exchange_rates_cache.get(path)
@@ -233,7 +243,6 @@ def fetch_exchange_rates(project_dir=None):
                 rates = stored
                 print(f'[汇率] 复用 {today} 项目记录，{len(rates)} 种货币，{path}')
             else:
-                # 请求前先记下当天已尝试，进程意外退出后也不会再次请求。
                 _write_exchange_rates_cache(path, today, 'pending', {})
                 try:
                     rates = _request_exchange_rates()
@@ -249,26 +258,33 @@ def fetch_exchange_rates(project_dir=None):
 
 
 def convert_price_to_usd(price_str, currency, rates=None, *, project_dir=None):
-    # 单个价格串换算成 USD；任一步不满足就原样返回（回退，不臆造换算）。
-    if not price_str or not currency:  # 无价格或无币种，无从换算，保持原值
+    """将金额除以每美元对应的外币汇率，返回保留两位小数的美元价格字符串。
+
+    未指定汇率表时按需查询项目汇率。美元金额、空值、缺少汇率或无法解析的价格原样返回。
+    """
+    if not price_str or not currency:
         return price_str
     currency = str(currency).upper().strip()
-    if currency == "USD":  # 本身就是美元，直接返回
+    if currency == "USD":
         return price_str
     if rates is None:
         rates = fetch_exchange_rates(project_dir)
     rate = (rates or {}).get(currency)
-    if not rate:  # 汇率表缺失或该币种无汇率，回退保留原价格与原币种
+    if not rate:
         return price_str
     try:
-        amount = float(str(price_str).strip())  # 价格必须能转成数字
+        amount = float(str(price_str).strip())
     except (ValueError, TypeError):
-        return price_str  # 非数字价格不动，交由原样保存
-    return f"{amount / float(rate):.2f}"  # er-api 以 USD 为基准，故除以该币种汇率得美元，保留两位
+        return price_str
+    return f"{amount / float(rate):.2f}"
 
 
 def prices_to_usd(price, compare, currency, *, project_dir=None):
-    # 对售价与原价一起做 USD 换算，返回 (售价, 原价, 币种)；无法换算时币种回退为原值。
+    """换算售价和划线价，返回两个价格及币种代码。
+
+    仅在汇率有效且所有非空金额均为有限非负数时换算外币并标记 USD，
+    否则保留两项原价及规范化后的币种代码。
+    """
     currency = str(currency or "").strip().upper()
     if not currency or currency == "USD":
         return price, compare, "USD" if currency == "USD" else currency
@@ -280,10 +296,10 @@ def prices_to_usd(price, compare, currency, *, project_dir=None):
                  and all(amount >= 0 and math.isfinite(amount) for amount in amounts))
     except (TypeError, ValueError):
         valid = False
-    if not valid:  # 汇率不可用或不认识该币种：价格原样、币种保留原值
+    if not valid:
         return price, compare, currency
     return (
         convert_price_to_usd(price, currency, rates),
         convert_price_to_usd(compare, currency, rates),
-        "USD",  # 换算成功才把币种标记为 USD，供下游与阶段 03 判断
+        "USD",
     )

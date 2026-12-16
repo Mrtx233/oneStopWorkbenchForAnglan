@@ -9,16 +9,17 @@ SIZE_NAME_PATTERN = re.compile(r'sizes?|尺寸', re.IGNORECASE)
 
 
 def is_color_name(name):
-    """维度名包含颜色关键词即识别，兼容 products_color 等前后缀写法。"""
+    """判断维度名称是否包含中英文颜色关键词，并兼容前后缀形式。"""
     return COLOR_NAME_PATTERN.search(str(name or '')) is not None
 
 
 def is_size_name(name):
-    """维度名包含尺码关键词即识别，兼容 products_size 等前后缀写法。"""
+    """判断维度名称是否包含中英文尺码关键词，并兼容前后缀形式。"""
     return SIZE_NAME_PATTERN.search(str(name or '')) is not None
 
 
 def canonical_option_name(name):
+    """将颜色和尺码维度名规范为 Color 或 Size，其他名称仅去除首尾空白。"""
     text = str(name or '').strip()
     if is_color_name(text):
         return 'Color'
@@ -28,6 +29,7 @@ def canonical_option_name(name):
 
 
 def _dimension(name):
+    """识别颜色或尺码维度，非目标维度返回 None。"""
     if is_color_name(name):
         return 'Color'
     if is_size_name(name):
@@ -36,11 +38,12 @@ def _dimension(name):
 
 
 def clean_option_value(value):
-    # 数字尺码等非字符串原样保留，只删除明确要求过滤的两种字符。
+    """删除字符串选项值中的反斜杠和 & 符号，其他类型的值保持不变。"""
     return value.replace('\\', '').replace('&', '') if isinstance(value, str) else value
 
 
 def _country_size_to_standard(value):
+    """按国家尺码映射表将数字尺码转换为标准字母尺码，无法识别时原样返回。"""
     if not isinstance(value, str):
         return value
     match = re.fullmatch(r'(US|UK|AUS|FR|ITY)\s*(\d+)(W)?', value.strip(), re.IGNORECASE)
@@ -69,7 +72,7 @@ def _country_size_to_standard(value):
 
 
 def _clean_size_value(value):
-    """保留统一尺码主体，移除括号/数字区间后缀并转换国家尺码。"""
+    """规范化 One Size、字母尺码和国家尺码，移除描述性括号及数字区间后缀。"""
     if not isinstance(value, str):
         return value
     # One Size 后面的国家码、数字区间或说明都不再保留，统一成平台使用的标准值。
@@ -97,6 +100,7 @@ def _clean_size_value(value):
 
 
 def _clean_values(values, *, size=False):
+    """清理选项值、过滤空白字符串并按原有顺序去重；可选执行尺码规范化。"""
     cleaned = []
     for value in values:
         value = clean_option_value(value)
@@ -110,7 +114,11 @@ def _clean_values(values, *, size=False):
 
 
 def clean_product_option_values(product):
-    """复制商品后清理目标维度，兼容汇总和原始 Shopify 结构，不改变调用方数据。"""
+    """返回清理颜色和尺码后的商品副本，保留输入记录不变。
+
+    含 option_counts 的汇总记录会同步更新已有的维度计数，合并同名颜色时保留首个非空图片地址。
+    原始商品则按选项位置同步清理各变体的对应字段。
+    """
     result = dict(product)
     options = product.get('options')
     if not isinstance(options, list):
@@ -137,7 +145,6 @@ def clean_product_option_values(product):
                             value = _clean_size_value(value)
                         if isinstance(value, str) and not value.strip():
                             continue
-                        # 清洗后同名颜色合并，保留首个非空图片地址。
                         if value not in mapping or not mapping[value]:
                             mapping[value] = image
                     prepared[name] = mapping

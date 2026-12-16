@@ -1,16 +1,4 @@
-# ======================== 切分核心层 ========================
-#
-# 职责: 两种 CSV 切分算法 + 对应 JSON 同步切分，独立实现、不依赖 switch_gui.py。
-#   split_by_title      —— 按 title 分组、按价格排序后，按「商品块(md5)」轮询分配到 N 份
-#   split_by_title_each —— 每个不同的 title 值独立写成一个文件
-#   split_json_by_md5   —— 按切分 CSV 各份的 md5 集合，从汇总 JSON 筛出对应商品对象
-#
-# 关键约定：同一 md5 的所有组合行始终落在同一份 CSV（不跨文件），
-# 因此 JSON 同步时每个商品对象只归入一份，无重复。
-# 依赖: 本阶段配置、标准库。
-# 禁止: 导入 tkinter / pandas / DrissionPage。
-# ========================================================
-
+"""按分类或指定份数切分商品表，并按每份的标识集合筛选商品记录。"""
 import csv
 import json
 import re
@@ -19,8 +7,8 @@ from pathlib import Path
 from . import config
 
 
-# 检测 CSV 编码：优先 utf-8-sig，退回 gbk / latin-1（兼容历史产物）。
 def _detect_encoding(path):
+    """试读 CSV 文件开头，按 UTF-8（兼容 BOM）、GBK、Latin-1 的顺序选择可解码的编码。"""
     for enc in ("utf-8-sig", "gbk", "latin-1"):
         try:
             with open(path, encoding=enc, newline="") as f:
@@ -31,8 +19,8 @@ def _detect_encoding(path):
     return "utf-8-sig"
 
 
-# 把价格（字符串或数字）转 float，无法解析返回 None。
 def _parse_price(value):
+    """去掉价格中的千位逗号和常见货币符号后转为浮点数，空值或解析失败时返回 None。"""
     if value is None:
         return None
     if isinstance(value, (int, float)):
@@ -47,14 +35,14 @@ def _parse_price(value):
         return None
 
 
-# 价格升序，无法解析的值排到末尾。
 def _price_sort_key(value):
+    """生成价格升序排序键，将无法解析的价格排在最后。"""
     price = _parse_price(value)
     return (price is None, price if price is not None else 0.0)
 
 
-# 把 title 值清洗成合法文件名：去掉 Windows 非法字符、控制字符、首尾空白与结尾点/空格。
 def sanitize_sheet_name(text):
+    """替换分类名中的文件名禁用字符，整理空白并移除末尾句点，结果为空时使用“未命名”。"""
     if text is None:
         text = ""
     text = str(text).strip()
@@ -66,7 +54,7 @@ def sanitize_sheet_name(text):
 
 
 def _read_csv(path):
-    """读 CSV，返回 (header, rows)；空文件返回 (None, [])。"""
+    """探测编码并读取 CSV 的表头和数据行，空文件返回 (None, [])。"""
     encoding = _detect_encoding(path)
     with open(path, encoding=encoding, newline="") as f:
         reader = csv.reader(f)
@@ -79,7 +67,7 @@ def _read_csv(path):
 
 
 def _available_output_paths(paths, overwrite):
-    """为一组关联文件选同一后缀，任一路径已占用就继续递增。"""
+    """为关联文件选择统一且未被占用的名称后缀，允许覆盖时直接返回原路径。"""
     paths = tuple(Path(path) for path in paths)
     if overwrite:
         return paths
@@ -93,7 +81,7 @@ def _available_output_paths(paths, overwrite):
 
 
 def _write_csv(path, header, rows, overwrite=True):
-    """按 utf-8 写出切分结果（与阶段三十字段表同编码约定）。"""
+    """以 UTF-8 写入表头和切分行，禁止覆盖时若文件已存在则抛出 FileExistsError。"""
     with open(path, "w" if overwrite else "x", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(header)
@@ -101,27 +89,22 @@ def _write_csv(path, header, rows, overwrite=True):
 
 
 def _bucket_by_product(groups, price_index, parts, md5_index):
-    """把按 title 分好的行，按「商品块(md5)」轮询分配到 parts 个桶。
+    """按分类把连续且 MD5 相同的行合为商品块，返回每份的行列表和标识集合。
 
-    同一 md5 的所有行始终在同一桶（不跨文件）；商品块按价格排序后，用全局轮询计数
-    依次分配到各桶，使各桶的商品数量尽量均匀。返回 [(bucket_rows, md5集合), ...]。
+    指定价格列时按块内首行价格在分类内升序排序。轮询计数跨分类累加，块内行保持原顺序。
     """
     buckets = [[] for _ in range(parts)]
     buckets_md5 = [set() for _ in range(parts)]
-    # 全局轮询计数：跨 title 组累加，避免每组都从桶 0 开始导致全部挤进第一份。
     counter = 0
     for rows in groups.values():
-        # 先把行按 md5 聚成商品块，保持块内原始行顺序。
         blocks = []
         for r in rows:
             if blocks and blocks[-1][0] == _row_md5(r, md5_index):
                 blocks[-1][1].append(r)
             else:
                 blocks.append([_row_md5(r, md5_index), [r]])
-        # 有价格列时，商品块按「块内第一条行的价格」排序（同商品价格一致，取首条即可）。
         if price_index is not None:
             blocks.sort(key=lambda b: _price_sort_key(b[1][0][price_index]))
-        # 轮询分配商品块：全局计数 i%parts，同一 md5 的块内行整体进同一桶。
         for md5, block_rows in blocks:
             k = counter % parts
             counter += 1
@@ -131,15 +114,15 @@ def _bucket_by_product(groups, price_index, parts, md5_index):
 
 
 def _row_md5(row, md5_index):
-    """按表头位置取商品标识，不依赖 md5 恰好是最后一列。"""
+    """读取并去除商品标识首尾的空白，列缺失或行过短时返回空字符串。"""
     return row[md5_index].strip() if md5_index is not None and md5_index < len(row) else ""
 
 
 def split_by_title(csv_path, parts, title_col=config.DEFAULT_TITLE_COL,
                    price_col=config.DEFAULT_PRICE_COL, overwrite=True, log=print):
-    """按 title_col 分组、按 price_col 排序后，按「商品块(md5)」轮询分配到 parts 个 CSV。
+    """将各分类的商品块轮流写入指定份数的 CSV，返回切分统计、标识集合和配套文件路径。
 
-    同一 md5 的所有组合行不跨文件。返回统计 dict，失败返回 None。
+    缺少 MD5 列时按分类分别从第一份开始逐行分配。文件为空或缺少分类列时返回 None。
     """
     csv_path = Path(csv_path)
     parts = max(1, int(parts))
@@ -157,16 +140,13 @@ def split_by_title(csv_path, parts, title_col=config.DEFAULT_TITLE_COL,
     if not has_price:
         log(f"[提示] 缺少「{price_col}」列，商品块保持原顺序：{csv_path.name}")
     pi = header.index(price_col) if has_price else None
-    # md5 列用于商品块聚合；缺失时整块作为单商品（不聚块），保持旧行为。
     has_md5 = config.MD5_COL in header
     md5_index = header.index(config.MD5_COL) if has_md5 else None
 
-    # 按 title 分组。
     groups = {}
     for r in rows:
         groups.setdefault(r[ti], []).append(r)
 
-    # 若无 md5 列，退回旧行为：按行轮询（仍能均分，但无法保证商品不跨文件）。
     if not has_md5:
         buckets = [[] for _ in range(parts)]
         buckets_md5 = [set() for _ in range(parts)]
@@ -175,7 +155,6 @@ def split_by_title(csv_path, parts, title_col=config.DEFAULT_TITLE_COL,
                 buckets[i % parts].append(r)
         pairs = list(zip(buckets, buckets_md5))
     else:
-        # 按商品块轮询（同一 md5 不跨文件）。
         pairs = _bucket_by_product(groups, pi, parts, md5_index)
 
     stem = csv_path.stem
@@ -185,7 +164,6 @@ def split_by_title(csv_path, parts, title_col=config.DEFAULT_TITLE_COL,
     json_targets = {}
     for k, (bucket, md5_set) in enumerate(pairs, 1):
         part_name = f"{stem}_{k}"
-        # 每一份一个子文件夹，内部再分 CSV/ 与 JSON/Data Analysis/。
         part_folder = outdir / part_name
         csv_dir = part_folder / "CSV"
         json_dir = part_folder / "JSON" / "Data Analysis"
@@ -206,19 +184,16 @@ def split_by_title(csv_path, parts, title_col=config.DEFAULT_TITLE_COL,
         "groups": len(groups),
         "parts": parts,
         "outputs": outputs,
-        "md5_sets": md5_sets,     # {输出CSV路径: 该份含有的md5集合}
-        "json_targets": json_targets,     # {输出CSV路径: 该份JSON目标路径}
+        "md5_sets": md5_sets,
+        "json_targets": json_targets,
     }
 
 
 def split_by_title_each(csv_path, title_col=config.DEFAULT_TITLE_COL,
                         overwrite=True, log=print):
-    """按 title 切分：每个不同的 title 值独立写成一个 CSV 文件。
+    """为每个分类单独写出一张 CSV，保留组内顺序并返回统计及配套 JSON 路径。
 
-    同一 title 的行天然不跨文件（同一 md5 也只属于一个 title）。
-    输出结构：<stem>_按title拆分/<分类>/CSV/<分类>.csv，对应 JSON 放到
-    <stem>_按title拆分/<分类>/JSON/Data Analysis/<分类>.json（由 split_json_by_md5 按 json_targets 写入）。
-    返回统计 dict，失败返回 None。
+    分类名清洗后重名时追加序号。文件为空或缺少分类列时返回 None。
     """
     csv_path = Path(csv_path)
 
@@ -234,7 +209,6 @@ def split_by_title_each(csv_path, title_col=config.DEFAULT_TITLE_COL,
     has_md5 = config.MD5_COL in header
     md5_index = header.index(config.MD5_COL) if has_md5 else None
 
-    # 按 title 值分组，保持组内原始顺序。
     groups = {}
     for r in rows:
         groups.setdefault(r[ti], []).append(r)
@@ -246,7 +220,7 @@ def split_by_title_each(csv_path, title_col=config.DEFAULT_TITLE_COL,
 
     outputs = []
     md5_sets = {}
-    json_targets = {}       # {csv路径: 目标json路径}
+    json_targets = {}
     used_names = {}
     for title, group in groups.items():
         name = sanitize_sheet_name(title)
@@ -254,7 +228,6 @@ def split_by_title_each(csv_path, title_col=config.DEFAULT_TITLE_COL,
         used_names[name] = count + 1
         if count:
             name = f"{name}_{count + 1}"
-        # 每个分类一个子文件夹，内部再分 CSV/ 与 JSON/Data Analysis/。
         cat_folder = out_folder / name
         csv_dir = cat_folder / "CSV"
         json_dir = cat_folder / "JSON" / "Data Analysis"
@@ -277,12 +250,12 @@ def split_by_title_each(csv_path, title_col=config.DEFAULT_TITLE_COL,
         "parts": len(groups),
         "outputs": outputs,
         "md5_sets": md5_sets,
-        "json_targets": json_targets,     # 每个分类 JSON 的目标路径
+        "json_targets": json_targets,
     }
 
 
 def load_json_products(json_path):
-    """读汇总 JSON，返回商品对象列表（每个元素是九字段 dict）；失败返回 None。"""
+    """将单个商品字典或数组中的字典整理为列表，文件缺失、读取失败或 JSON 语法错误时返回 None。"""
     json_path = Path(json_path)
     if not json_path.is_file():
         return None
@@ -299,22 +272,18 @@ def load_json_products(json_path):
 
 
 def split_json_by_md5(products, md5_sets, json_targets=None, overwrite=True, log=print):
-    """按 md5_sets（{csv路径: md5集合}）把商品对象筛进对应的 .json。
+    """按每份 CSV 的 MD5 集合筛选商品并写入配套 JSON，返回各文件路径和商品数。
 
-    每个商品对象只归入其 md5 首次命中的那份（md5 不跨文件，故每个商品只出现一次）。
-    json_targets 指定每个 CSV 对应的 JSON 目标路径；缺省时与 CSV 同名同目录（.json 后缀替换）。
-    返回 [(json_path, 商品数), ...]。
+    同一标识取首条商品记录。写入前校验所有必需标识，缺失时抛出 ValueError。
     """
     json_targets = json_targets or {}
 
-    # 建立 md5 -> 商品 映射；同一 md5 只保留一个对象（商品级唯一）。
     by_md5 = {}
     for prod in products:
         md5 = str(prod.get("md5") or "").strip()
         if md5:
             by_md5.setdefault(md5, prod)
 
-    # 新拆色商品只存在于阶段三的配套 JSON；缺失时应提示重新导出，避免静默写出空 JSON。
     required = set().union(*md5_sets.values())
     missing = required.difference(by_md5)
     if missing:
@@ -323,10 +292,8 @@ def split_json_by_md5(products, md5_sets, json_targets=None, overwrite=True, log
     written = []
     for csv_path, md5_set in md5_sets.items():
         csv_path = Path(csv_path)
-        # JSON 目标路径：优先用 json_targets 指定，否则与 CSV 同名同目录。
         target = json_targets.get(str(csv_path))
         if target is None:
-            # 独立调用时可另存；主切分传入的目标已与 CSV 配对，不能再单独改名。
             target, = _available_output_paths((csv_path.with_suffix(".json"),), overwrite)
         json_path = Path(target)
         json_path.parent.mkdir(parents=True, exist_ok=True)

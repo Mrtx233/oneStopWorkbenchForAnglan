@@ -1,6 +1,3 @@
-# ======================== 浏览器工具层 ========================
-# 统一 create_browser：阶段 01/02 共用同一套「随机端口 + 无痕 + 代理 + 重试」逻辑，
-# 避免两处复制粘贴导致一处改了另一处忘改。日志走 print，经 stdout 由 worker 回传。
 import os
 import random
 from pathlib import Path
@@ -14,14 +11,12 @@ except ImportError:  # DrissionPage 为可选依赖：缺失时降级，保证�
     Chromium = None
     ChromiumOptions = None
 
-    class ContextLostError(Exception):  # 占位异常，使浏览器不可用时上层逻辑不至崩溃
+    class ContextLostError(Exception):
         pass
 
 
-# 常见的 Chrome / Edge 安装路径候选：按优先级探测，命中存在的第一个即可。
-# 新版 Chrome 常驻 LocalAppData 下，Edge 则多在 Program Files；顺序兼顾两者。
 _BROWSER_PATH_CANDIDATES = (
-    os.environ.get('CHROME_PATH'),                    # 显式环境变量优先
+    os.environ.get('CHROME_PATH'),
     r'C:\Program Files\Google\Chrome\Application\chrome.exe',
     r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
     os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe'),
@@ -31,8 +26,7 @@ _BROWSER_PATH_CANDIDATES = (
 
 
 def find_browser_path(explicit_path=None):
-    # 定位浏览器可执行文件：显式传入路径 > 环境变量 > 常见安装路径。
-    # 返回首个存在的路径；全部落空返回 None，由上层给出可读报错。
+    """按指定路径、CHROME_PATH 和常见安装路径依次查找浏览器，返回首个可用文件路径或 None。"""
     if explicit_path and Path(explicit_path).is_file():
         return str(explicit_path)
     for candidate in _BROWSER_PATH_CANDIDATES:
@@ -49,8 +43,10 @@ def create_browser(
     retries=3,
     browser_path=None,
 ):
-    # 按参数启动 Chromium；端口被占用则换随机端口重试，全失败才抛错。
-    # browser_path：浏览器可执行文件路径；未显式给出时自动探测 Chrome/Edge。
+    """按代理、无痕和图片加载选项启动 Chromium，返回浏览器实例。
+
+    启动失败时重新随机选择调试端口。找不到可执行文件或耗尽尝试次数时抛出 RuntimeError。
+    """
     co = ChromiumOptions()
     resolved_path = find_browser_path(browser_path)
     if not resolved_path:
@@ -60,13 +56,13 @@ def create_browser(
         )
     co.set_browser_path(resolved_path)
     if incognito:
-        co.incognito(on_off=True)  # 无痕：避免复用旧会话/缓存影响页面结构
+        co.incognito(on_off=True)
     if disable_images:
-        co.set_argument("--blink-settings=imagesEnabled=false")  # 禁图提速
+        co.set_argument("--blink-settings=imagesEnabled=false")
     if proxy:
-        co.set_argument(f"--proxy-server={proxy}")  # 走本地代理；传 None 即直连
+        co.set_argument(f"--proxy-server={proxy}")
     low, high = port_range
-    random_port = random.randint(low, high)  # 随机调试端口，规避多任务/残留进程端口冲突
+    random_port = random.randint(low, high)
     co.set_local_port(random_port)
     for attempt in range(retries):
         try:
@@ -74,7 +70,6 @@ def create_browser(
             print(f"浏览器启动成功，端口: {random_port}")
             return chrome
         except Exception as e:
-            # 启动失败多为端口占用：记录后换一个随机端口再试
             print(f"端口 {random_port} 启动失败 (尝试 {attempt + 1}/{retries}): {e}")
             random_port = random.randint(low, high)
             co.set_local_port(random_port)

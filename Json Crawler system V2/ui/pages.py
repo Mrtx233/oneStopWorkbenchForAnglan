@@ -12,6 +12,7 @@ from .theme import (
 
 class CrawlerPages:
     def _build(self):
+        """创建工作台外框、侧栏导航、项目目录栏、页面区域和任务状态底栏。"""
         shell = ttk.Frame(self.root)
         shell.pack(fill='both', expand=True)
         shell.columnconfigure(2, weight=1)
@@ -80,6 +81,7 @@ class CrawlerPages:
         status_label.bind('<Configure>', lambda event: status_label.configure(wraplength=event.width))
 
         def sync_task_details(*_):
+            """根据任务参数摘要是否为空显示或隐藏底栏详情标签。"""
             if self.lock_text.get():
                 self.lock_label.pack(fill='x', pady=(0, 8), before=bar)
             else:
@@ -88,6 +90,7 @@ class CrawlerPages:
         self.lock_text.trace_add('write', sync_task_details)
 
     def _section_header(self, panel, title, hint=None):
+        """创建页面区块标题和可选提示，并返回标题行容器。"""
         row = ttk.Frame(panel)
         row.pack(fill='x', pady=(0, 8))
         ttk.Label(row, text=title, style='Section.TLabel').pack(side='left')
@@ -96,6 +99,7 @@ class CrawlerPages:
         return row
 
     def _text_box(self, panel):
+        """创建带滚动条和焦点边框的多行文本输入框，并返回文本控件。"""
         frame = tk.Frame(panel, bg=INPUT_BG, highlightbackground=LINE, highlightthickness=1)
         frame.pack(fill='both', expand=True)
         scroll = ttk.Scrollbar(frame)
@@ -111,6 +115,7 @@ class CrawlerPages:
         return text
 
     def _links(self, panel):
+        """构建链接采集页，提供分类网址、页数、XPath 输入和启动操作。"""
         self.heading(panel, NAMES[1], '从分类页面提取商品链接，按域名保存到项目的 Json 目录')
         bottom = ttk.Frame(panel)
         bottom.pack(side='bottom', fill='x', pady=(16, 0))
@@ -127,6 +132,7 @@ class CrawlerPages:
         placeholder.place(x=12, y=12)
 
         def sync_placeholder(_event=None):
+            """根据分类文本框内容及焦点状态显示或隐藏占位提示。"""
             if self.categories.get('1.0', 'end-1c') or self.root.focus_get() == self.categories:
                 placeholder.place_forget()
             else:
@@ -137,12 +143,14 @@ class CrawlerPages:
         self.categories.bind('<FocusOut>', sync_placeholder, add='+')
         self.categories.bind('<KeyRelease>', sync_placeholder, add='+')
         def on_text_changed(_event=None):
+            """响应文本框修改事件，更新占位提示并重置 Tk 修改标志。"""
             if self.categories.edit_modified():
                 sync_placeholder()
                 self.categories.edit_modified(False)
         self.categories.bind('<<Modified>>', on_text_changed)
 
     def _products(self, panel):
+        """构建商品采集页，提供采集选项、域名文件列表及刷新和启动操作。"""
         self.heading(panel, NAMES[2], '读取域名文件，将商品详情、选项和图片链接保存为 JSON')
         self._section_header(panel, '采集设置')
         settings = ttk.Frame(panel)
@@ -181,6 +189,7 @@ class CrawlerPages:
         self._sync_file_hint()
 
     def _sync_file_hint(self):
+        """更新域名文件数量，并在列表为空时显示空态提示。"""
         count = self.product_files.size()
         self.file_count.set(f'{count} 个域名文件')
         if count:
@@ -189,6 +198,7 @@ class CrawlerPages:
             self.file_empty.place(relx=0.5, rely=0.5, anchor='center')
 
     def _analysis(self, panel):
+        """构建数据分析与表格切分页，提供组合选项、切分参数和数据预览。"""
         self.heading(panel, NAMES[3], '从商品 JSON 整理颜色和尺码组合，预览、导出或切分 CSV')
         settings = ttk.Frame(panel)
         settings.pack(fill='x')
@@ -270,14 +280,16 @@ class CrawlerPages:
         self._sync_preview_hint()
 
     def _sync_preview_hint(self):
+        """根据预览表是否有数据显示或隐藏空态提示。"""
         if self.preview.get_children():
             self.preview_empty.place_forget()
         else:
             self.preview_empty.place(relx=0.5, rely=0.56, anchor='center')
 
     def _pricing(self, panel):
+        """构建价格处理页，提供输入来源、定价规则和导出流程选项。"""
         self.heading(panel, NAMES[4], '合并十字段表，按选定规则处理价格并导出 WooCommerce CSV')
-        self._section_header(panel, '数据来源', '留空使用当前项目 CSV 目录')
+        self._section_header(panel, '数据来源', '留空读取项目 CSV/ 首层的 *_style.csv，单份切分表可单独选择')
         source = ttk.Frame(panel)
         source.pack(fill='x')
         ttk.Button(source, text='清空', command=lambda: self.price_input.set('')).pack(side='right')
@@ -306,12 +318,13 @@ class CrawlerPages:
         self._section_header(flows, '导出选项')
         ttk.Checkbutton(flows, text='生成原价表（原价/）', variable=self.make_raw_prices).pack(anchor='w', pady=(4, 8))
         ttk.Checkbutton(flows, text='按尺码匹配价格（价格匹配/）', variable=self.match_prices).pack(anchor='w')
-        ttk.Label(flows, text='两项都不选时，仅合并和导出', style='Muted.TLabel').pack(anchor='w', pady=(12, 0))
+        ttk.Label(flows, text='两项都不选时，WP 表和合并表存入合并/', style='Muted.TLabel').pack(anchor='w', pady=(12, 0))
         self.action(flows, '处理价格并导出', lambda: self.start([4])).pack_configure(pady=(16, 0))
 
     def _image_download(self, panel):
+        """构建图片下载页，提供 WP CSV、目标站地址、并发数和下载操作。"""
         self.heading(panel, PAGE_NAMES[5], '下载 WooCommerce CSV 的 Images，并改写为目标站上传路径')
-        self._section_header(panel, 'WP 导出文件', '可扫描当前项目的原价/价格匹配目录')
+        self._section_header(panel, 'WP 导出文件', '可扫描当前项目的合并、原价和价格匹配目录')
         row = ttk.Frame(panel)
         row.pack(fill='x')
         ttk.Entry(row, textvariable=self.image_csv).pack(side='left', fill='x', expand=True)

@@ -3,18 +3,16 @@ from pathlib import Path
 
 
 def run(settings, stop, emit):
-    # 输入优先取工作台指定路径，否则默认项目下的 CSV 目录
+    """校验输入路径和定价规则，执行所选流程并上报进度与产物。停止时保留已完成的文件。"""
     source = Path(settings.get('price_input') or (Path(settings['project']) / 'CSV'))
     if not source.exists():
         raise ValueError(f'价格处理输入不存在：{source}')
     if stop.is_set():
         return
-    # 两个流程开关：未勾选的流程整段不跑，也就不会落对应的产物文件
     make_raw = bool(settings.get('make_raw_prices', False))
     match = bool(settings.get('match_prices', True))
     from . import pricing_config as pricing, pipeline
 
-    # 解析工作台传入的价差上限与候选窗口，尺码梯度匹配使用这些参数
     rules = pricing.resolve_rules(settings.get('price_spread_percent'),
                                   settings.get('window_lower'),
                                   settings.get('window_upper'))
@@ -25,7 +23,6 @@ def run(settings, stop, emit):
     try:
         result = pipeline.run(
             source,
-            # on_step 回调把步骤进度转成 progress 事件发回工作台
             on_step=lambda current, total, text: emit('progress', current=current, total=total, text=text),
             stop=stop,
             rules=rules,
@@ -33,16 +30,13 @@ def run(settings, stop, emit):
             match=match,
         )
     except pipeline.StopRequested:
-        # worker 根据停止信号统一发送一次 result。
         emit('log', text='价格处理已在当前步骤边界停止，已完成产物已保留\n')
         return
-    # 归位输出基准目录：文件输入取父级、CSV 目录再上跳一级
-    base = source.parent if source.is_file() else source
-    if base.name.lower() == 'csv':
-        base = base.parent
-    # 只上报本轮真正产出的目录；两个流程都没勾时改报合并表
-    for name, on in (('原价', make_raw), ('价格匹配', match)):
-        if on:
-            emit('artifact', path=str(base / name), text=name)
-    if not (make_raw or match):
-        emit('artifact', path=str(result['paths'].merged), text='合并表')
+    paths = result['paths']
+    emit('artifact', path=str(paths.merged), text='合并表')
+    if make_raw:
+        emit('artifact', path=str(paths.raw.parent), text='原价')
+    if match:
+        emit('artifact', path=str(paths.matched.parent), text='价格匹配')
+    for path in result['wp']:
+        emit('artifact', path=str(path), text='WooCommerce CSV')

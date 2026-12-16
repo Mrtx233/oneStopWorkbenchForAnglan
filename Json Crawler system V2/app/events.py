@@ -6,6 +6,7 @@ from .constants import PREFIX
 
 
 def _valid(event):
+    """校验子进程事件的类型和必需字段，拒绝不符合协议的数据。"""
     if not isinstance(event, dict):
         return False
     kind = event.get('kind')
@@ -36,6 +37,7 @@ def _valid(event):
 
 
 def parse_line(line, stage):
+    """将 worker 输出解析为带阶段号的事件；无效协议行保留为普通日志。"""
     if line.startswith(PREFIX):
         try:
             event = json.loads(line[len(PREFIX):])

@@ -9,17 +9,15 @@ from common.product_model import (
 from app.url_utils import normalize_url_dashes
 from . import network as network_utils
 
-# Color / Size 的维度名判定与归一由 common/product_model.py 统一维护，
-# 这里按原函数名导入，阶段内调用方式与导入路径保持不变。
 
 
 def effective_size_mode(title, use_standard_sizes=True):
-    """模式完全由开关决定；保留 title 参数以兼容已有调用。"""
+    """按开关返回 standard 或 original，保留 title 参数以兼容原有调用。"""
     return 'standard' if use_standard_sizes else 'original'
 
 
 def has_missing_size_details(row):
-    """历史汇总有正数尺码数量但无明细时，需从源商品重新采集，不能仅凭数量还原。"""
+    """判断历史记录是否有正数尺码计数却缺少非空的尺码明细列表。"""
     counts = row.get("option_counts") or {}
     if not isinstance(counts, dict) or not any(
         is_size_name(name) and isinstance(count, (int, float)) and count > 0
@@ -34,7 +32,7 @@ def has_missing_size_details(row):
 
 
 def needs_size_refresh(row, use_standard_sizes=True):
-    """缺明细或尺码模式改变时补采；没有模式标记的旧记录按原先标准模式兼容。"""
+    """判断是否因尺码明细缺失或模式变化而需要补采，旧记录缺少模式时按标准尺码处理。"""
     if has_missing_size_details(row):
         return True
     counts = row.get("option_counts") or {}
@@ -44,7 +42,7 @@ def needs_size_refresh(row, use_standard_sizes=True):
 
 
 def needs_option_refresh(row, use_standard_sizes=True):
-    """补采历史缺失的其他维度明细，并保留原有尺码修复与模式切换规则。"""
+    """判断是否需补采尺码或其他选项，检查有正数计数的维度是否缺少对应明细。"""
     if needs_size_refresh(row, use_standard_sizes):
         return True
     counts = row.get("option_counts") or {}
@@ -63,14 +61,13 @@ def needs_option_refresh(row, use_standard_sizes=True):
 
 
 def needs_description_refresh(row, keep_description_images=False, keep_description_tables=False):
-    """旧清洗已经删除的图片 / 表格只能重新采集；关闭保留开关可直接清洗现有描述。"""
+    """判断是否需要重新采集此前未保留的描述图片或表格，关闭保留选项时无需补采。"""
     return ((bool(keep_description_images)
              and row.get('description_image_mode', 'remove') != 'keep')
             or (bool(keep_description_tables)
                 and row.get('description_table_mode', 'remove') != 'keep'))
 
 
-# 标准模式直接按清洗、去重后的尺码数量套用标准序列。
 SIZE_VALUES_BY_COUNT = {
     1: ("One Size",),
     2: ("S", "M"),
@@ -80,24 +77,24 @@ SIZE_VALUES_BY_COUNT = {
     6: ("XS", "S", "M", "L", "XL", "2XL"),
     7: ("XS", "S", "M", "L", "XL", "2XL", "3XL"),
     8: ("XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL"),
-    9: ("XXS", "XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL"),  # 超过 9 个尺码时保留原值
+    9: ("XXS", "XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL"),
 }
 
 
 def standardize_size_values(size_values):
-    """直接按尺码数量替换整组；数量不在预设表时保留原值。"""
+    """按尺码数量返回对应的标准序列，数量超出预设范围时返回原值列表。"""
     original = list(size_values)
     return list(SIZE_VALUES_BY_COUNT.get(len(original), original))
 
 
 def skip_image_indexes(count, positions):
-    # 把"跳图位置"翻译成图片下标集合（0 基）：正数按序、负数按倒数，越界的位置忽略。
+    """将从 1 起算的正序位置和从 -1 起算的倒序位置转换为零基下标集合，忽略零和越界值。"""
     dropped = set()
     for position in positions or []:
-        if position > 0:  # 第 N 张 → 下标 N-1
+        if position > 0:
             if 1 <= position <= count:
                 dropped.add(position - 1)
-        elif position < 0:  # 倒数第 N 张 → 下标 count-N（-1 即最后一张）
+        elif position < 0:
             index = count + position
             if 0 <= index < count:
                 dropped.add(index)
@@ -105,16 +102,21 @@ def skip_image_indexes(count, positions):
 
 
 def filter_gallery_images(images, skip_positions, color_urls):
-    # 相册图先剔除用户指定跳过的位序，再去掉已被颜色图占用的 URL，避免同一图重复出现。
+    """按原图顺序跳过指定位置，再排除已用作颜色图的链接，返回剩余相册图。"""
     dropped = skip_image_indexes(len(images), skip_positions)
     kept = [src for index, src in enumerate(images) if index not in dropped]
-    used = {url for url in (color_urls or []) if url}  # 颜色维度的图不算作普通相册图
+    used = {url for url in (color_urls or []) if url}
     return [src for src in kept if src not in used]
 
 
 def parse_product_object(data, *, url, title, fennei, skip_positions=None, currency="", use_standard_sizes=True,
                   keep_description_images=False, keep_description_tables=False, md5="", project_dir=None):
-    # 把原始 Shopify 商品字典解析成九字段汇总行（外加可选 currency / size_mode / md5）。
+    """将 Shopify 商品解析为 Product，保留分类、链接标识和各选项的明细。
+
+    分别取变体售价与划线价的众数并互补缺失值，按商品数据、传入币种、店铺接口
+    的顺序确定币种，再尝试换算为美元。每种颜色取首张可匹配的变体图，
+    从相册中排除颜色图和指定位置的图片，并按设置处理尺码和商品描述。
+    """
     product = clean_product_option_values(data["product"])
     variants = product.get("variants") or []
     images = product.get("images") or []
@@ -122,29 +124,26 @@ def parse_product_object(data, *, url, title, fennei, skip_positions=None, curre
     size_mode = effective_size_mode(title, use_standard_sizes)
 
     def mode(field):
-        # 取该字段在所有变体里的众数：价格通常一致，取众数比取首个更稳健。
+        """返回变体指定字段的众数，并列时取先出现的值，缺失值按空字符串计。"""
         counts = Counter("" if v.get(field) is None else v[field] for v in variants)
         return counts.most_common(1)[0][0] if counts else ""
 
-    price = mode("price")            # 售价：变体价格众数
-    compare = mode("compare_at_price")  # 原价：变体对比价众数
-    price, compare = fill_missing_prices(price, compare)  # 任一价格缺失时，用另一价格补齐
-    # 币种优先级：商品 JSON 自带 > 传入参数 > 店铺 cart.js 兜底识别
+    price = mode("price")
+    compare = mode("compare_at_price")
+    price, compare = fill_missing_prices(price, compare)
     currency = network_utils.extract_currency(data) or str(currency or "").strip().upper()
     if not currency:
         currency = network_utils.detect_shop_currency_http(url)
     price, compare, currency = network_utils.prices_to_usd(price, compare, currency, project_dir=project_dir)
-    images = sorted(images, key=lambda image: image.get("position") or 0)  # 按 position 排序，恢复展示顺序（缺失按 0）
-    # 建立 图片ID→归一化URL 映射，供颜色选项按 image_id 反查其颜色图
+    images = sorted(images, key=lambda image: image.get("position") or 0)
     images_by_id = {image["id"]: normalize_url_dashes(image["src"]) for image in images
                     if image.get("id") is not None and image.get("src")}
     by_name = {canonical_option_name(option["name"]): option.get("values") or []
-               for option in raw_options}  # 归一化后的选项名→取值列表
-    dimensions = []  # 选项维度对象：Color → {颜色: 图片}，Size 与其他 → 取值列表
-    color_urls = []  # 收集颜色图 URL，稍后从相册中排除
+               for option in raw_options}
+    dimensions = []
+    color_urls = []
     color_option = next((option for option in raw_options if is_color_name(option.get("name"))), None)
     if color_option is not None:
-        # 定位颜色选项在 options 里的序位，拼出变体上的 optionN 字段名
         color_index = next(
             (index for index, option in enumerate(raw_options, 1) if option is color_option),
             1,
@@ -152,43 +151,38 @@ def parse_product_object(data, *, url, title, fennei, skip_positions=None, curre
         color_field = f"option{color_option.get('position') or color_index}"
         colors = {}
         for color in color_option.get("values") or []:
-            # 每个颜色取首个能对上 image_id 的变体图作为该颜色的代表图，找不到留空
             colors[color] = next(
                 (images_by_id[v["image_id"]] for v in variants
                  if v.get(color_field) == color and v.get("image_id") in images_by_id),
                 "",
             )
         color_urls = list(colors.values())
-        dimensions.append(OptionDimension("Color", colors))  # Color 维度：颜色名→图片 URL
+        dimensions.append(OptionDimension("Color", colors))
     if "Size" in by_name:
         size_values = by_name["Size"]
-        # 开启后所有商品直接按数量套标准序列，不按标题跳过。
         values = standardize_size_values(size_values) if size_mode == 'standard' else size_values
         dimensions.append(OptionDimension("Size", list(values)))
-    # 数量以外也保留其他选项的真实取值，阶段三通过开关决定是否参与组合。
     dimensions.extend(OptionDimension(name, list(values)) for name, values in by_name.items()
                       if name and name not in ("Color", "Size") and values)
-    gallery = [normalize_url_dashes(image["src"]) for image in images if image.get("src")]  # 全部相册图 URL
-    # 汇总行的所有字段统一由 Product 对象承载：这里只负责从原始商品算出取值，
-    # 字段校验、类型统一、可选键省略与序列化都交给 common/product_model.py。
+    gallery = [normalize_url_dashes(image["src"]) for image in images if image.get("src")]
     return Product(
-        url=url,                                     # 商品页地址（对象内统一编码，保留表情路径）
-        title=title,                                 # 商品标题（取自 Shopify product.title）
-        fennei=fennei,                               # 分类标题（来自阶段 01 的分组键）
+        url=url,
+        title=title,
+        fennei=fennei,
         body_html=product.get("body_html"),
-        price=price,                                 # 已尽力换算为 USD 的售价
-        compare_at_price=compare,                    # 划线价（任一价格缺失时，两价互补）
-        images=filter_gallery_images(gallery, skip_positions, color_urls),  # 去掉跳图位与颜色图后的相册
-        options=dimensions,                          # Color/Size 与其他维度的完整取值
+        price=price,
+        compare_at_price=compare,
+        images=filter_gallery_images(gallery, skip_positions, color_urls),
+        options=dimensions,
         option_counts={name: len(values) for name, values in by_name.items()},
         currency=currency,
         size_mode=size_mode if "Size" in by_name else "",
         description_image_mode="keep" if keep_description_images else "remove",
         description_table_mode="keep" if keep_description_tables else "remove",
-        md5=md5,                                    # 阶段 01 透传的 url 的 md5（可选）
+        md5=md5,
     )
 
 
 def parse_product(data, **kwargs):
-    """保留字典返回接口；运行器直接复用 parse_product_object 的已清洗对象。"""
+    """解析 Shopify 商品并返回汇总字典，供需要字典格式的调用方使用。"""
     return parse_product_object(data, **kwargs).to_dict()

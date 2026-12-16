@@ -39,12 +39,13 @@ MONO_CANDIDATES = ('Cascadia Code', 'Consolas', 'SF Mono', 'Menlo', 'DejaVu Sans
 
 
 def bind_focus_border(widget, frame):
-    """输入框或列表获得焦点时高亮外框。"""
+    """为控件注册焦点进出回调，聚焦时高亮外框、失焦时恢复默认边框色。"""
     widget.bind('<FocusIn>', lambda _e: frame.configure(highlightbackground=FOCUS))
     widget.bind('<FocusOut>', lambda _e: frame.configure(highlightbackground=LINE))
 
 
 def choose_font(root, candidates):
+    """从候选字体中选择系统已安装的字体；没有匹配项时返回 Tk 默认字体。"""
     have = set(tkfont.families(root))
     for name in candidates:
         if name in have:

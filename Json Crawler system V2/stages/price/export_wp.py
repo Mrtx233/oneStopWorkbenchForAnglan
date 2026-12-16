@@ -1,16 +1,4 @@
-"""第四步：十字段表（style）直接转 WooCommerce CSV，不再经由 Shopify 中间格式。
-
-输入为阶段 04 产出的原价表 / 匹配表（.csv），列契约与阶段 03 CSV_FIELDS 一致：
-title, name, price1, price2, styles1, styles2, styles3, src_links, link-href, details, md5。
-styles2/styles3 为占位列，不参与转换，输入可省略。
-
-styles1 结构：`首列属性名#组合1#组合2#...`，每个组合片段为
-`首值&属性名2&值2&属性名3&值3$售价$原价@图片`（styles2/styles3 阶段 03 固定留空，
-所有维度都塞在 styles1 里，用 & 连接名值对）。
-
-对每张表逐商品完成：选项维度展开 → 派生子/父 SKU → 聚合 WP 商品树 → 写 WP CSV。
-输出文件名 wp-<源文件名>.csv，与源表同目录。
-"""
+"""将款式表直接转换为 WooCommerce 商品及变体导入表。"""
 import csv
 import hashlib
 import string
@@ -22,14 +10,14 @@ import pandas as pd
 from common import styles_codec
 from common.atomic_io import replace_file
 from app.url_utils import normalize_url_dashes
+from .styles_utils import read_style_csv
 
 
-_SKU_ALPHABET = string.digits + string.ascii_uppercase  # 0-9 + A-Z，共 36 个字符
+_SKU_ALPHABET = string.digits + string.ascii_uppercase
 
 
 def deterministic_parent_sku(product_md5, used_skus):
-    # 父商品 SKU：由「商品 md5 + 计数器」确定性派生，格式 SKU+8位数字。
-    # md5 取其中数字补足 8 位；碰撞时递增计数器重算。
+    """根据商品摘要生成带 SKU 前缀的八位数字编号，冲突时递增计数重算并登记新编号。"""
     counter = 0
     while True:
         seed = f"{product_md5 or ''}:{counter}"
@@ -45,12 +33,11 @@ def deterministic_parent_sku(product_md5, used_skus):
 
 
 def deterministic_variant_sku(product_md5, variant_index):
-    # 变体 SKU：由「商品 md5 + 变体序号」确定性派生，格式 5-5-5（数字+大写字母）。
-    # 首字符固定为数字且非 0（1-9），其余 14 位用 36 进制（0-9 + A-Z）。
+    """根据商品摘要和变体序号生成三组五位字符的 SKU，首位为非零数字。"""
     seed = f"{product_md5 or ''}:{variant_index}"
     digest = hashlib.md5(seed.encode('utf-8')).hexdigest()
     n = int(digest, 16)
-    chars = [string.digits[n % 9 + 1]]  # 首字符从 1-9 里取，保证非 0 开头且不以字母开头
+    chars = [string.digits[n % 9 + 1]]
     n //= 9
     for _ in range(14):
         chars.append(_SKU_ALPHABET[n % 36])
@@ -60,7 +47,7 @@ def deterministic_variant_sku(product_md5, variant_index):
 
 
 def _dedup_variant_sku(product_md5, variant_index, used_skus):
-    # 兼容旧表中多行复用 md5 的情况：按序号递增兜底去重。
+    """递增变体序号直至得到未使用的 SKU，将其加入已用集合并返回。"""
     sku = deterministic_variant_sku(product_md5, variant_index)
     while sku in used_skus:
         variant_index += 1
@@ -70,7 +57,7 @@ def _dedup_variant_sku(product_md5, variant_index, used_skus):
 
 
 def _split_styles(value):
-    # styles 按 '#' 切段（只切未转义分隔符）；兼容旧数据 '$' 开头缺属性名前导
+    """按未转义的井号拆分款式，为直接以价格开头的旧记录补上空属性名。"""
     if pd.isna(value):
         return ['']
     text = str(value)
@@ -80,7 +67,7 @@ def _split_styles(value):
 
 
 def _clean_option_name(raw):
-    # WP 属性名清洗：占位名 'Title' 或以 '$' 开头（旧数据脏值）视为无属性
+    """将占位名称 Title 和以美元符号开头的异常属性名置空。"""
     raw = str(raw or '')
     if raw == 'Title' or raw.startswith('$'):
         return ''
@@ -88,7 +75,7 @@ def _clean_option_name(raw):
 
 
 def WPTitle(opt1, opt2, opt3):
-    # 由三档选项值拼 WP 子变体名后缀：Option1 用 '-'、Option2/3 用 ',' 分隔，缺档即止
+    """按顺序拼接最多三个选项值作为变体名称后缀，遇到空值即停止。"""
     title = ''
     if opt1:
         title += "-" + opt1
@@ -100,17 +87,16 @@ def WPTitle(opt1, opt2, opt3):
 
 
 def WPAdd(value, obj):
-    # 把 value 追加进逗号列表 obj：跳过空值与已存在项，用于父商品汇总图片/选项值
+    """将非空且尚未出现的值追加到逗号分隔的列表中，返回更新后的字符串。"""
     if value != "" and value not in obj.split(','):
         obj = value if obj == "" else obj + "," + value
     return obj
 
 
 def _export_prices(sale, compare):
-    """有有效折扣（划线价高于售价）时 Sale=售价、Regular=划线价；否则售价写 Regular、Sale 留空。"""
+    """按促销价、常规价的顺序返回导出值。只有正售价低于有效划线价时才填促销价。"""
     try:
         current, original = Decimal(str(sale)), Decimal(str(compare))
-        # 严格小于：售价等于划线价（平价）不算折扣，否则无折扣商品会被导出成折扣商品
         paired = current.is_finite() and original.is_finite() and 0 < current < original
     except (InvalidOperation, ValueError):
         paired = False
@@ -118,7 +104,7 @@ def _export_prices(sale, compare):
 
 
 def _wp_header():
-    # WooCommerce 产品导入器列头（顺序固定，导入器按此识别）
+    """返回 WooCommerce 导入文件的有序列名，包含三组属性列。"""
     return ["Type", "SKU", "Name", "Published", "Visibility in catalog", "Description",
             "In stock?", "Stock", "Sale price", "Regular price", "Categories", "Images",
             "Parent", "Position", "Attribute 1 name", "Attribute 1 value(s)",
@@ -129,25 +115,23 @@ def _wp_header():
 
 
 def _to_float(value):
-    # 安全转 float，空/非法返回 None
+    """将输入转为浮点数，空值、NaN 或无法解析的值返回 None。"""
     try:
         if value is None or value == '' or (isinstance(value, float) and pd.isna(value)):
             return None
         f = float(value)
-        return f if f == f else None  # 排除 NaN
+        return f if f == f else None
     except (TypeError, ValueError):
         return None
 
 
 def convert_to_wp(input_file_name, output_file_name):
-    """读一张 style 表，逐商品展开并聚合为 WP 商品树，写入 wp-*.csv。"""
-    print(f"读取：{input_file_name}", flush=True)
-    input_df = pd.read_csv(input_file_name, dtype=str, keep_default_na=False)
+    """校验款式表并写出 WooCommerce CSV，缺少必要列时抛出 ValueError。
 
-    required = ['title', 'name', 'price1', 'price2', 'details', 'src_links',
-                'styles1']
-    if not all(col in input_df.columns for col in required):
-        raise ValueError(f"输入文件缺少必要的列：{input_file_name}")
+    无选项商品写为单行，有选项商品展开为父商品和变体行，父行汇总图片及最多三组属性值。
+    """
+    print(f"读取：{input_file_name}", flush=True)
+    input_df = read_style_csv(input_file_name)
 
     has_md5 = 'md5' in input_df.columns
     priced_flags = (input_df['定价状态'].isin(('已匹配', '原价', '低价'))
@@ -156,21 +140,20 @@ def convert_to_wp(input_file_name, output_file_name):
 
     rows = []
     used_parent_skus = set()
-    used_variant_skus = set()  # 变体/单值商品 SKU 全量去重，兼容旧表复用 md5。
+    used_variant_skus = set()
     total = len(input_df)
 
     for idx in range(total):
         name = str(input_df.at[idx, 'name'] or '').strip()
         title = str(input_df.at[idx, 'title'] or '').strip()
         details = str(input_df.at[idx, 'details'] or '')
-        collection = title  # Categories 取自分类标题
+        collection = title
         md5 = str(input_df.at[idx, 'md5'] or '').strip() if has_md5 else ''
 
         main_price1 = input_df.at[idx, 'price1']
         main_price2 = input_df.at[idx, 'price2']
         priced = bool(priced_flags.at[idx])
 
-        # 图片列表：src_links 以 '#' 分隔，破折号归一化，去重保序汇总到父商品
         raw_srcs = str(input_df.at[idx, 'src_links'] or '')
         images = ""
         for src in raw_srcs.split('#'):
@@ -178,13 +161,10 @@ def convert_to_wp(input_file_name, output_file_name):
             if src:
                 images = WPAdd(src, images)
 
-        # 三档：Option1 Name 取自 styles1 首段；Option1 Value 是各组合片段；
-        # styles2/styles3 阶段 03 固定空，Option2/Option3 的名值从 styles1 组合片段的 & 名值对里拆出
         style_parts = _split_styles(input_df.at[idx, 'styles1'])
         opt1_name = _clean_option_name(styles_codec.unescape(style_parts[0]))
         o1_segments = style_parts[1:] or ['']
 
-        # 展开：每个组合片段解码出 (首值, 属性名2, 值2, 属性名3, 值3, ...) 与价格、图片
         variants = []
         for seg in o1_segments:
             values, sale, compare, image = styles_codec.decode_segment(seg)
@@ -203,12 +183,10 @@ def convert_to_wp(input_file_name, output_file_name):
                 'image': normalize_url_dashes(image) if image else '',
             })
 
-        # 判定是否有真实选项：任一变体有非空的首值即视为有维度
         has_real_option = any(v['opt1_value'] or v['opt2_value'] or v['opt3_value']
                               for v in variants)
 
         if not has_real_option:
-            # 单值商品：simple，SKU 直接沿用确定性派生的变体 SKU
             variant_sku = _dedup_variant_sku(md5, 0, used_variant_skus)
             first = variants[0] if variants else {'sale': None, 'compare': None}
             sale_str, reg_str = _export_prices(first['sale'] or '', first['compare'] or '')
@@ -229,7 +207,6 @@ def convert_to_wp(input_file_name, output_file_name):
             rows.append(entity)
             continue
 
-        # 有真实选项：variable 父实体 + 逐个 variation 子变体
         parent_sku = deterministic_parent_sku(md5, used_parent_skus)
         parent = {
             "Type": "variable", "SKU": parent_sku, "Name": name, "Published": "1",
@@ -251,7 +228,6 @@ def convert_to_wp(input_file_name, output_file_name):
 
         for i, v in enumerate(variants):
             sale_str, reg_str = _export_prices(v['sale'] or '', v['compare'] or '')
-            # Option2/Option3 属性名取本变体段内解析出的名（首个变体非空时定父级属性名）
             if v['opt2_name'] and not parent["Attribute 2 name"]:
                 parent["Attribute 2 name"] = _clean_option_name(v['opt2_name'])
                 parent["Attribute 2 visible"] = "1"
@@ -278,7 +254,6 @@ def convert_to_wp(input_file_name, output_file_name):
                 "Attribute 3 value(s)": v['opt3_value'],
                 "Attribute 3 visible": "", "Attribute 3 global": "1" if v['opt3_value'] else "",
             }
-            # 汇总图片与选项值回父实体（去重）
             if v['image']:
                 parent["Images"] = WPAdd(v['image'], parent["Images"])
             parent["Attribute 1 value(s)"] = WPAdd(v['opt1_value'], parent["Attribute 1 value(s)"])
@@ -289,11 +264,11 @@ def convert_to_wp(input_file_name, output_file_name):
         if (idx + 1) % 25 == 0 or idx + 1 == total:
             print(f'展开进度：{idx + 1}/{total} 个商品，{len(rows)} 行', flush=True)
 
-    # 原子写出 WP CSV
     target = Path(output_file_name)
     header = _wp_header()
 
     def _write(path):
+        """按导入列顺序将商品和变体写入临时 CSV，缺失字段留空。"""
         with open(path, 'w', newline='', encoding='utf-8-sig') as f:
             writer = csv.DictWriter(f, fieldnames=header)
             writer.writeheader()
@@ -305,7 +280,7 @@ def convert_to_wp(input_file_name, output_file_name):
 
 
 def check_wp_skus(input_file_name):
-    """检查 WP CSV 中的 SKU 重复和孤立 variation，不修改导出文件。"""
+    """只读核对导出表中的重复 SKU 和找不到父商品的变体，打印摘要并返回两类明细。"""
     path = Path(input_file_name)
     with open(path, encoding='utf-8-sig', newline='') as f:
         rows = list(csv.DictReader(f))
@@ -357,7 +332,7 @@ def check_wp_skus(input_file_name):
 
 
 def run(sources):
-    # 输入为若干 style 表（原价表 / 匹配表），逐个直接转 WP；产物名 wp-<源文件名 stem>.csv
+    """逐表生成同目录下带 wp- 前缀的 CSV，核对 SKU 后返回输出路径列表。"""
     outputs = []
     print('第四步：style 直转 WooCommerce')
     for source in sources:

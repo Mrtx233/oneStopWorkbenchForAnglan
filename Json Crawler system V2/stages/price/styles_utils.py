@@ -4,7 +4,21 @@ import pandas as pd
 from common import styles_codec
 
 
+def read_style_csv(path):
+    """逐表校验导出所需的列，防止不相干的 CSV 在合并后获得空商品字段。"""
+    required = ('title', 'name', 'price1', 'price2', 'details', 'src_links', 'styles1')
+    try:
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError(f'款式表没有表头：{path}') from exc
+    missing = [name for name in required if name not in frame.columns]
+    if missing:
+        raise ValueError(f'款式表 {path} 缺少必要列：{", ".join(missing)}')
+    return frame
+
+
 def to_float(value):
+    """将价格转成有限浮点数，无法解析或结果非有限时返回 None。"""
     try:
         amount = float(value)
         return amount if math.isfinite(amount) else None
@@ -13,6 +27,7 @@ def to_float(value):
 
 
 def parse_styles(raw):
+    """解码款式字段，返回首个选项名和变体列表，将低于售价的划线价调至售价。"""
     if pd.isna(raw) or str(raw).strip() == '':
         return None, []
     segments = styles_codec.split(str(raw), '#')
@@ -29,6 +44,7 @@ def parse_styles(raw):
 
 
 def fix_styles(raw):
+    """仅重写划线价低于售价的变体，返回修正后的款式字符串和修正数量。"""
     if pd.isna(raw) or str(raw).strip() == '':
         return raw, 0
     segments = styles_codec.split(str(raw), '#')

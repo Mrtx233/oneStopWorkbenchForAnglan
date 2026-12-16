@@ -1,4 +1,4 @@
-"""Download WooCommerce CSV images and rewrite successful URLs."""
+"""下载 WooCommerce 商品图片并生成替换图片地址后的 CSV。"""
 import csv
 from datetime import datetime
 import hashlib
@@ -25,15 +25,21 @@ RETRYABLE_STATUS = {408, 425, 429}
 
 
 def split_image_values(value):
+    """按逗号拆分图片列，去掉首尾空白和空项，保留原顺序。"""
     return [part.strip() for part in re.split(r'\s*,\s*', value or '') if part.strip()]
 
 
 def split_urls(value):
+    """提取图片列中使用 HTTP 或 HTTPS 协议的地址。"""
     return [part for part in split_image_values(value)
             if urlsplit(part).scheme.lower() in {'http', 'https'}]
 
 
 def _image_data(content, content_type, url):
+    """返回图片字节和扩展名。有 Pillow 时校验图片并统一为 JPEG，透明区域填白。
+
+    缺少 Pillow 时保留原始字节，根据响应类型或网址后缀推断格式，无法识别则抛出 ValueError。
+    """
     if Image is not None:
         try:
             image = Image.open(BytesIO(content))
@@ -66,6 +72,7 @@ def _image_data(content, content_type, url):
 
 
 def _atomic_csv(path, fieldnames, rows):
+    """按指定列顺序将数据写入带 BOM 的临时 CSV，写完再替换目标文件。"""
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile('w', encoding='utf-8-sig', newline='',
@@ -81,6 +88,11 @@ def _atomic_csv(path, fieldnames, rows):
 
 
 def run_download(csv_path, wp_site, workers, stop, emit):
+    """并发下载或复用本地图片，将成功项的地址改写到新 CSV 中，不向 WordPress 上传文件。
+
+    目标地址按运行当月的上传目录生成。失败或因停止而跳过的项保留原地址，只有失败项计入清单。
+    收到停止请求后仍写出新 CSV 并返回 stopped，否则根据是否有下载失败返回 partial 或 success。
+    """
     source = Path(csv_path).expanduser().resolve()
     if not source.is_file() or source.suffix.lower() != '.csv':
         raise ValueError(f'WP CSV 文件不存在或格式不正确：{source}')
@@ -110,6 +122,10 @@ def run_download(csv_path, wp_site, workers, stop, emit):
     failures = {}
 
     def download(url):
+        """复用按网址散列命名的非空缓存，未命中时下载图片并对暂时性错误重试。
+
+        返回原地址、目标地址和错误信息，失败时目标地址为 None。
+        """
         digest = hashlib.md5(url.encode('utf-8')).hexdigest()
         existing = next((path for path in image_dir.glob(digest + '.*')
                          if path.is_file() and path.stat().st_size > 0), None)

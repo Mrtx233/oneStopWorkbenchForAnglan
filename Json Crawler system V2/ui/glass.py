@@ -10,14 +10,13 @@ from .theme import (
 )
 
 
-# 圆角必须完全落在九宫格固定区内，否则拉伸区会把弧线带到直边上。
 CONTROL_RADIUS = 6
 CONTROL_SLICE = CONTROL_RADIUS + 2
 CONTROL_IMAGE_SIZE = CONTROL_SLICE * 3
 
 
 def rounded_image(master, fill, outline):
-    """生成等厚描边的 RGBA 圆角素材，透明度超采样保持边缘平滑。"""
+    """生成带透明边缘和圆角描边的 RGBA PNG 图像，并返回 Tk PhotoImage。"""
     size, radius = CONTROL_IMAGE_SIZE, CONTROL_RADIUS
     fill_rgb, edge_rgb = (
         tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
@@ -27,7 +26,7 @@ def rounded_image(master, fill, outline):
     middle = size / 2
     offsets = (0.125, 0.375, 0.625, 0.875)
     for y in range(size):
-        pixels.append(0)  # PNG 每行的过滤类型：不作差分。
+        pixels.append(0)
         for x in range(size):
             samples = []
             for oy in offsets:
@@ -44,6 +43,7 @@ def rounded_image(master, fill, outline):
                 pixels.extend((0, 0, 0, 0))
 
     def chunk(kind, data):
+        """按 PNG 格式封装图块的类型、数据、长度和校验码，并返回字节串。"""
         return (struct.pack('!I', len(data)) + kind + data
                 + struct.pack('!I', zlib.crc32(kind + data) & 0xffffffff))
 
@@ -54,7 +54,7 @@ def rounded_image(master, fill, outline):
 
 
 def indicator_image(master, *, kind='check', selected=False, disabled=False, focused=False, size=18, gap=6):
-    """复选/单选图标；右侧透明留白维持标签间距，图形边缘用采样柔化。"""
+    """绘制带状态配色和抗锯齿效果的复选框或单选框图标，并返回 Tk PhotoImage。"""
     image = tk.PhotoImage(master=master, width=size + gap, height=size)
     fill = DISABLED_BG if disabled and selected else PRIMARY if selected else SOFT if disabled else INPUT_BG
     edge = LINE if disabled else FOCUS if focused else PRIMARY if selected else LINE
@@ -63,15 +63,18 @@ def indicator_image(master, *, kind='check', selected=False, disabled=False, foc
         fill = SOFT if disabled else INPUT_BG
         mark = DISABLED_FG if disabled else PRIMARY
     def rgb(color):
+        """将十六进制颜色转换为 RGB 整数元组。"""
         return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
     background, fill_rgb, edge_rgb, mark_rgb = map(rgb, (SURFACE, fill, edge, mark))
     middle = size / 2
     def shape_distance(x, y):
+        """计算指定坐标到单选圆形或复选框轮廓的有符号距离。"""
         if kind == 'radio':
             return math.hypot(x - middle, y - middle) - (middle - 1)
         qx, qy = abs(x - middle) - (middle - 5), abs(y - middle) - (middle - 5)
         return math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - 4
     def segment_distance(x, y, a, b):
+        """计算指定坐标到线段的最短欧氏距离。"""
         dx, dy = b[0] - a[0], b[1] - a[1]
         t = max(0, min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy)))
         return math.hypot(x - a[0] - t * dx, y - a[1] - t * dy)
@@ -100,6 +103,7 @@ def indicator_image(master, *, kind='check', selected=False, disabled=False, foc
 
 class NavItem(tk.Canvas):
     def __init__(self, master, index, title, family, mono_family, command):
+        """初始化可点击的侧栏导航画布，并注册尺寸、指针、键盘焦点和激活事件。"""
         super().__init__(master, bg=SIDE, bd=0, highlightthickness=0,
                          width=168, height=36, cursor='hand2', takefocus=True)
         self.index, self.title = index, title
@@ -115,23 +119,28 @@ class NavItem(tk.Canvas):
         self.bind('<space>', self._activate)
 
     def _activate(self, _event):
+        """聚焦导航项并调用页面切换命令，返回 break 以阻止事件继续传播。"""
         self.focus_set()
         self.command()
         return 'break'
 
     def _set_hover(self, value):
+        """更新鼠标悬停状态并重绘导航项。"""
         self.hovered = value
         self._draw()
 
     def _set_focus(self, value):
+        """更新键盘焦点状态并重绘导航项。"""
         self.focused = value
         self._draw()
 
     def set_selected(self, value):
+        """更新页面选中状态并重绘导航项。"""
         self.selected = value
         self._draw()
 
     def _draw(self, _event=None):
+        """按选中、悬停和焦点状态重绘导航背景、指示条、序号与标题。"""
         self.delete('all')
         width = self.winfo_width()
         if width <= 2:

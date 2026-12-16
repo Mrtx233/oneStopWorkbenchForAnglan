@@ -8,13 +8,17 @@ from . import analyzer, option_split, product_parser, config
 
 
 def run(settings, stop, emit):
+    """校验分析参数并上报选项统计，按操作类型预览前 200 个组合或分域名导出 CSV 和 JSON。
+
+    预览只发送事件，不写文件。预览结束或在开始处理某个域名前检测到停止信号时返回 None。
+    每个域名先写配套 JSON，再写 CSV。导出成功返回 success，有失败记录时返回 partial，
+    没有任何域名导出成功时抛出 ValueError。
+    """
     source = Path(settings['project']) / 'Json' / 'Data Analysis'
     groups = analyzer.domain_groups(source)
     if not groups:
         raise ValueError('Data Analysis 目录没有汇总 JSON，请先运行阶段二')
-    # 默认按 Color + Size 拆行，与界面上的勾选项一致
     selected = settings.get('options', ['Color', 'Size'])
-    # 上限在这里先校验：输入非法要在工作台刚启动时就报错，而不是跑到一半
     limits = product_parser.normalize_option_limits(settings.get('option_limits'))
     color_images_only = bool(settings.get('color_images_only'))
     gallery_image_limit = settings.get('gallery_image_limit', 4)
@@ -32,7 +36,6 @@ def run(settings, stop, emit):
         print(f'属性上限（每行最多 N 个，多余拆行）：{limits}', flush=True)
     if color_images_only:
         print('拆色不补相册：src_links 只保留本件颜色图', flush=True)
-    # 汇总 JSON 已由阶段二统一为 USD，本阶段可完全离线导出。
     counts, totals, combos = analyzer.stat_options(source)
     selected = option_split.select_option_names(
         selected, (name for name, total in totals.items() if total > 0),
@@ -42,7 +45,6 @@ def run(settings, stop, emit):
         print(f'其他维度参与组合，本轮选项：{selected}', flush=True)
     emit('stats', options=dict(counts), totals=dict(totals), products=sum(combos.values()))
     if settings.get('action') == 'preview':
-        # 只生成前 200 个组合，其余按维度数量计算总数，不展开也不落盘。
         rows, total, missing = analyzer.expand_cartesian(
             source, selected, option_limits=limits, row_limit=200, stop=stop)
         if not stop.is_set():
@@ -54,7 +56,7 @@ def run(settings, stop, emit):
     failures = []
     for index, (domain, path) in enumerate(groups, 1):
         if stop.is_set():
-            return  # 一个域名一个文件，停止时最多丢当前这个，已写出的表都是完整的
+            return
         try:
             products = []
             rows, skipped = analyzer.build_ten_field_rows(
@@ -66,15 +68,13 @@ def run(settings, stop, emit):
                 continue
             target = output / f'{domain}_style.csv'
             json_target = target.with_suffix('.json')
-            # 与 CSV 一行一商品对应，保存拆色后的新 md5 和本块颜色，供阶段 3.1 同步切分。
             def _write_products(tmp_path):
+                """将与当前域名 CSV 各行对应的商品记录写入临时 JSON，供后续同步切分。"""
                 with open(tmp_path, 'w', encoding='utf-8') as f:
                     json.dump(products, f, ensure_ascii=False, indent=2)
             replace_file(json_target, _write_products, '.json')
-            # 原子写盘统一走 replace_file：先写同目录临时文件再 os.replace，
-            # 中途被杀或断电不会留下半截 CSV，也不会覆盖成空文件。
-            # utf-8-sig 带 BOM，Excel/WPS 双击打开中文不乱码；csv.writer 自动处理含逗号/换行的字段。
             def _write(tmp_path):
+                """按配置的字段顺序写入带 BOM 的临时 CSV，缺失的字段留空。"""
                 with open(tmp_path, 'w', newline='', encoding='utf-8-sig') as f:
                     writer = csv.writer(f)
                     writer.writerow(config.CSV_FIELDS)
@@ -86,7 +86,6 @@ def run(settings, stop, emit):
             emit('artifact', path=str(target), text='十字段表')
             emit('artifact', path=str(json_target), text='十字段表对应商品 JSON')
         except Exception as exc:
-            # 单个域名失败不中断整轮：记下原因，最后汇总成一个清单文件给使用者核对
             failures.append(f'{domain}：{exc}')
             print(f'导出失败，跳过 {domain}：{exc}', flush=True)
     if failures:
