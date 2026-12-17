@@ -61,11 +61,63 @@ TABLE_REF_PATTERN = re.compile(
     r'|见下(?:表|图|方表格)|如下表',
     re.IGNORECASE,
 )
-SIZE_HEADING_PATTERN = re.compile(
-    r'^(?:(?:size|sizing)\s*(?:guide|chart|table)|measurements?(?:\s*(?:guide|chart|table))?'
-    r'|尺码(?:表|对照表|指南|说明)?|尺寸(?:表|对照表)?)[:：]?$',
+# 尺码表标题的主体：size/sizing chart、size guide、size table、measurement(s) guide/table/chart，
+# 以及中文「尺码表 / 尺码对照表 / 尺码指南 / 尺码说明 / 尺寸表 / 尺寸对照表」。
+_SIZE_HEADING_CORE = (
+    r'(?:size|sizing)\s*(?:guide|chart|table)'
+    r'|measurements?(?:\s*(?:guide|chart|table))?'
+    r'|尺码(?:表|对照表|指南|说明)?'
+    r'|尺寸(?:表|对照表)?'
+)
+# 标题主体后面允许的说明后缀，任一可选、可组合：括号单位 (cm)/(inch)/(cm/inch)、
+# as a reference / for reference / reference、& fit / and fit / fit。
+_SZ_UNIT = r'(?:[（(][^）)]*[）)])'            # 括号单位，如 (cm) / (inch) / (cm/inch)
+_SZ_REF = r'(?:as\s+a\s+reference|for\s+reference|reference)'
+_SZ_FIT = r'(?:(?:&|and)[ \t]*)?fit'
+_SZ_SEP = r'[ \t]*'
+_SIZE_HEADING_SUFFIX = (
+    r'(?:' + _SZ_SEP + _SZ_UNIT + r')?'       # 可选括号单位
+    + r'(?:' + _SZ_SEP + _SZ_REF + r')?'      # 可选 reference 说明
+    + r'(?:' + _SZ_SEP + _SZ_FIT + r')?'      # 可选 & fit / fit
+)
+# 完整标题：整块文本从头到尾就是尺码表标题（可带冒号/句号），命中后整块删除。
+SIZE_HEADING_FULL_PATTERN = re.compile(
+    r'^(?:' + _SIZE_HEADING_CORE + r')[ \t]*' + _SIZE_HEADING_SUFFIX + r'[:：.。]?[ \t]*$',
     re.IGNORECASE,
 )
+# 标题前缀：以尺码表标题开头、后接冒号/横线及后续说明文字（如 "Size Chart: Please refer..."），
+# 命中后剥离前缀，剩余文字再按句过滤。
+SIZE_HEADING_PREFIX_PATTERN = re.compile(
+    r'^(?:' + _SIZE_HEADING_CORE + r')[ \t]*' + _SIZE_HEADING_SUFFIX + r'[ \t]*(?:[:：\-–—]|$)[ \t]*',
+    re.IGNORECASE,
+)
+
+
+def _normalize_heading_text(text):
+    """归一化用于标题判定的文本：还原常见空白实体、去零宽字符、压缩连续空白并去首尾空格。"""
+    if not text:
+        return ''
+    text = text.replace('&nbsp;', ' ').replace('\u00a0', ' ')
+    text = text.replace('\u200b', '').replace('\u200c', '').replace('\u200d', '')
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def _clean_heading_text(text):
+    """判断一段文本是否为孤立尺码表标题或标题前缀。
+
+    返回 None 表示整段应删除；返回剩余文本表示剥掉标题前缀后保留的正文
+    （可能为空字符串）；返回原文本表示无需处理。
+    """
+    normalized = _normalize_heading_text(text)
+    if not normalized:
+        return text
+    if SIZE_HEADING_FULL_PATTERN.match(normalized):
+        return None
+    stripped = SIZE_HEADING_PREFIX_PATTERN.sub('', normalized, count=1)
+    if stripped != normalized:
+        return stripped
+    return text
 
 
 def _drop_table_refs(text):
@@ -80,24 +132,56 @@ def _drop_table_refs(text):
     return ''.join(kept)
 
 
+class _Node:
+    """二次清理用的轻量节点：缓存子节点、自身文本与属性，便于整棵子树判断。"""
+
+    __slots__ = ('tag', 'attrs', 'children', 'text', 'void', 'startend')
+
+    def __init__(self, tag, attrs=None, *, void=False, startend=False):
+        self.tag = tag
+        self.attrs = attrs or []
+        self.children = []
+        self.text = ''
+        self.void = void
+        self.startend = startend
+
+    def text_content(self):
+        """递归拼接整棵子树的文本（含子节点），用于标题判定。"""
+        parts = [self.text]
+        for child in self.children:
+            parts.append(child.text_content())
+        return _normalize_heading_text(''.join(parts))
+
+    def has_visual(self):
+        """子树里是否还有图片这类视觉内容；用于标题清理时避免把图删成空标题。"""
+        if self.tag == 'img':
+            return True
+        return any(child.has_visual() for child in self.children)
+
+
 class _TableRefCleaner(HTMLParser):
-    """二次清理：删掉指向已删除表格的句子，以及内容只剩尺码表标题的元素。"""
+    """二次清理：删掉指向已删除表格的句子，以及内容只剩尺码表标题的元素。
+
+    采用先建树、后判定的两段式：每个节点都能拿到完整子树文本，
+    从而正确处理 <p><strong>Size Chart:</strong></p> 这类嵌套行内标签，
+    也能对根层裸文本按行判定尺码表标题。
+    """
 
     block_tags = {'p', 'div', 'li', 'td', 'th', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
+    # 不承载正文的行内元素：其文本只参与父级的标题判定，自身不单独判标题。
+    inline_tags = {'strong', 'b', 'span', 'font', 'em', 'i', 'u', 'small', 'big', 's', 'strike'}
+    # 判定标题时直接看其文本的元素（块级元素与带视觉内容的容器）。
+    heading_scope_tags = block_tags | {'section', 'article', 'header', 'footer', 'figcaption', 'figure'}
 
-    def __init__(self):
-        super().__init__(convert_charrefs=False)  # 文本已由上一轮转义过，这里原样透传
-        self.parts = []
-        self.frames = []
+    def __init__(self, *, drop_refs=True, drop_headings=True):
+        super().__init__(convert_charrefs=False)
+        self.drop_refs = drop_refs
+        self.drop_headings = drop_headings
+        self.root = _Node('#root')
+        self.stack = [self.root]
 
-    def _target(self):
-        return self.frames[-1]['parts'] if self.frames else self.parts
-
-    def _flush(self, frame):
-        text = re.sub(r'\s+', ' ', ''.join(frame['text'])).strip()
-        if frame['tag'] in self.block_tags and text and SIZE_HEADING_PATTERN.match(text):
-            return  # 只剩标题文字：整个元素丢弃
-        self._target().extend(frame['parts'])
+    def _top(self):
+        return self.stack[-1]
 
     @staticmethod
     def _render_attrs(attrs):
@@ -109,49 +193,104 @@ class _TableRefCleaner(HTMLParser):
         return ''.join(pieces)
 
     def handle_starttag(self, tag, attrs):
+        parent = self._top()
         if tag in ('br', 'hr', 'wbr'):
-            self._target().append(f'<{tag}>')
+            node = _Node(tag, attrs, void=True)
+            parent.children.append(node)
             return
         if tag in ('img', 'source', 'track', 'embed', 'param', 'meta', 'link', 'base', 'input'):
-            self._target().append(f'<{tag}{self._render_attrs(attrs)}>')
+            node = _Node(tag, attrs, void=True)
+            parent.children.append(node)
             return
-        self.frames.append({'tag': tag, 'parts': [f'<{tag}{self._render_attrs(attrs)}>'], 'text': []})
+        node = _Node(tag, attrs)
+        parent.children.append(node)
+        self.stack.append(node)
 
     def handle_startendtag(self, tag, attrs):
-        self._target().append(f'<{tag}{self._render_attrs(attrs)}>')
+        node = _Node(tag, attrs, void=True, startend=True)
+        self._top().children.append(node)
 
     def handle_endtag(self, tag):
-        index = None
-        for position in range(len(self.frames) - 1, -1, -1):
-            if self.frames[position]['tag'] == tag:
-                index = position
+        for position in range(len(self.stack) - 1, 0, -1):
+            if self.stack[position].tag == tag:
+                del self.stack[position:]
                 break
-        if index is None:
-            self._target().append(f'</{tag}>')
-            return
-        while len(self.frames) > index:
-            frame = self.frames.pop()
-            if frame['tag'] == tag:
-                frame['parts'].append(f'</{tag}>')
-            self._flush(frame)
 
     def handle_data(self, data):
-        data = _drop_table_refs(data)
-        if not data:
+        if self.drop_refs:
+            data = _drop_table_refs(data)
+            if not data:
+                return
+        self._top().text += data
+
+    # ---- 输出序列化 ----
+    def _render_open(self, node):
+        if node.startend:
+            return f'<{node.tag}{self._render_attrs(node.attrs)}>'
+        return f'<{node.tag}{self._render_attrs(node.attrs)}>'
+
+    def _emit(self, node, out):
+        """递归输出节点：块级节点先判标题，命中则整棵丢弃；内联/空元素原样输出。"""
+        if node.void:
+            if node.tag == 'br':
+                out.append('<br>')
+            elif node.tag == 'hr':
+                out.append('<hr>')
+            elif node.tag == 'wbr':
+                out.append('<wbr>')
+            elif node.tag == 'img':
+                out.append(f'<img{self._render_attrs(node.attrs)}>')
+            else:
+                out.append(self._render_open(node))
             return
-        self._target().append(data)
-        if self.frames:
-            self.frames[-1]['text'].append(data)
+
+        if node.tag == '#root':
+            # 根层裸文本按行判定尺码表标题：整行命中删除，行首是标题前缀则剥前缀，
+            # 其余文本原样保留（普通描述中的 size chart 用词不受影响）。
+            if node.text and self.drop_headings:
+                kept_lines = []
+                for line in node.text.splitlines():
+                    cleaned = _clean_heading_text(line)
+                    if cleaned is None:
+                        continue
+                    kept_lines.append(cleaned)
+                node.text = '\n'.join(kept_lines)
+            out.append(node.text)
+            for child in node.children:
+                self._emit(child, out)
+            return
+
+        # 只有需要判标题的元素才走标题规则；内联标签始终透传，其文本已并入父级判断。
+        is_scope = node.tag in self.heading_scope_tags
+        if self.drop_headings and is_scope:
+            content = node.text_content()
+            cleaned = _clean_heading_text(content)
+            if cleaned is None:
+                return  # 孤立标题，整棵删除
+            if cleaned != content:
+                node.text = cleaned
+                node.children = []  # 前缀剥离后丢弃其内联子标签，保留纯文本
+
+        out.append(self._render_open(node))
+        out.append(node.text)
+        for child in node.children:
+            self._emit(child, out)
+        out.append(f'</{node.tag}>')
 
     def get_html(self):
-        while self.frames:
-            self._flush(self.frames.pop())
-        return ''.join(self.parts).strip()
+        out = []
+        for child in self.root.children:
+            self._emit(child, out)
+        return ''.join(out).strip()
 
 
-def strip_table_references(html):
-    """表格删除后清理悬空引用；没有表格的调用方不会走到这里。"""
-    cleaner = _TableRefCleaner()
+def strip_table_references(html, *, drop_refs=True, drop_headings=True):
+    """清理删表后留下的引用句和孤立尺码表标题，返回整理后的 HTML。
+
+    drop_refs 为 False 时不删指向表格/尺码图的句子，只删孤立标题；
+    drop_headings 为 False 时只删指向句、不删标题（用于保留表格时避免误删表的标签）。
+    """
+    cleaner = _TableRefCleaner(drop_refs=drop_refs, drop_headings=drop_headings)
     cleaner.feed(html)
     cleaner.close()
     return cleaner.get_html()
@@ -217,6 +356,7 @@ class CleanBodyHtmlParser(HTMLParser):
         self.frames = []      # 未闭合元素栈：闭合时才知道子树文本是否命中删除规则
         self.skip_stack = []
         self.removed_tables = 0  # 删掉的 table 数量，供二次清理判断是否需要删悬空引用
+        self.removed_images = 0  # 删掉的 img 数量，供二次清理判断是否清理只剩标题的图片占位
         self.table_depth = 0     # 当前处于 table 子树内的嵌套层数，>0 时标签保留原始属性
 
     @staticmethod
@@ -344,6 +484,8 @@ class CleanBodyHtmlParser(HTMLParser):
             self.frames.append(frame)
             return
         if tag in self.removed_void_tags:
+            if tag == 'img':
+                self.removed_images += 1
             return
         # 只保留标签名称，统一去掉 style、class、id 等属性。
         if tag in self.void_tags:  # br / hr / wbr 等自闭合标签不产生元素帧
@@ -394,7 +536,11 @@ class CleanBodyHtmlParser(HTMLParser):
         if self.table_depth > 0:
             self._current_parts().append(f'<{tag}{self._render_attrs(attrs)}>')
             return
-        if tag not in self.removed_content_tags | self.removed_void_tags:
+        if tag in self.removed_void_tags:
+            if tag == 'img':
+                self.removed_images += 1
+            return
+        if tag not in self.removed_content_tags:
             self._current_parts().append(f'<{tag}>')
 
     def handle_data(self, data):
@@ -452,8 +598,13 @@ def clean_body_html(body_html, *, keep_images=False, keep_tables=False):
     parser.feed(prepared)
     parser.close()
     html = parser.get_html()
-    if parser.removed_tables:  # 删过表格才清理悬空引用，普通描述完全不受影响
-        without_refs = strip_table_references(html)
+    # 删过表格或图片才删指向它们的句子；普通描述中的 size chart 用词不受影响。
+    refs_dirty = parser.removed_tables > 0 or parser.removed_images > 0
+    # 关闭表格保留（默认）时，即使源描述没有 <table>，也清理孤立的尺码表标题，
+    # 覆盖“尺码表是图片”或“只有标题没有表”的情况；保留表格时标题作为表的标签保留。
+    drop_headings = not keep_tables
+    if refs_dirty or drop_headings:
+        without_refs = strip_table_references(html, drop_refs=refs_dirty, drop_headings=drop_headings)
         if without_refs != html:
             # 引用文字被删后可能留下嵌套空壳；在本次清洗内收尾，
             # 避免调用方必须再次清洗才能得到稳定结果。
