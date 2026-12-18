@@ -4,3 +4,7 @@ Anglan_Crawler_Data/
 .idea/
 __pycache__/
 *.pyc
+
+# 描述编辑器打包产物
+Utils/Description Design/build/
+Utils/Description Design/dist/

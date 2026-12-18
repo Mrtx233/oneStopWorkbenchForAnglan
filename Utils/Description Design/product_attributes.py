@@ -36,9 +36,42 @@ def attribute_columns(header):
 
 
 def format_attribute_values(raw):
-    """把逗号分隔的属性值规整成 ", " 分隔（Blue,Pink -> Blue, Pink）。"""
-    parts = [p.strip() for p in str(raw or "").split(",")]
+    """把属性值规整为 ", " 分隔；支持逗号分隔字符串或列表/元组。"""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(p).strip() for p in raw]
+    else:
+        parts = [p.strip() for p in str(raw or "").split(",")]
     return ", ".join(p for p in parts if p)
+
+
+def option_attribute_pairs(options):
+    """从 JSON 的 options 提取 [(属性名, 值列表), ...]。
+
+    options 形如 [{"Color": {"Blue": 图片URL, ...}}, {"Size": ["S", "M", ...]}]：
+    字典键按原顺序作为颜色值，列表直接作为属性值。
+    """
+    pairs = []
+    if not isinstance(options, list):
+        return pairs
+    for entry in options:
+        if not isinstance(entry, dict):
+            continue
+        for name, values in entry.items():
+            attr_name = str(name or "").strip()
+            if not attr_name:
+                continue
+            if isinstance(values, dict):
+                vals = [str(v).strip() for v in values.keys()]
+            elif isinstance(values, (list, tuple)):
+                vals = [str(v).strip() for v in values]
+            elif values is None:
+                vals = []
+            else:
+                vals = [str(values).strip()]
+            vals = [v for v in vals if v]
+            if vals:
+                pairs.append((attr_name, vals))
+    return pairs
 
 
 def build_attribute_block(name, attribute_pairs):

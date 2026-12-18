@@ -127,30 +127,43 @@ def _drop_table_refs(text):
 
 
 class _Node:
-    """二次清理用的轻量节点：缓存子节点、自身文本与属性，便于整棵子树判断。"""
+    """二次清理用的轻量节点：按文档顺序缓存文本与子节点，便于整棵子树判断。"""
 
-    __slots__ = ('tag', 'attrs', 'children', 'text', 'void', 'startend')
+    __slots__ = ('tag', 'attrs', 'content', 'void', 'startend')
 
     def __init__(self, tag, attrs=None, *, void=False, startend=False):
         self.tag = tag
         self.attrs = attrs or []
-        self.children = []
-        self.text = ''
+        self.content = []  # 字符串与子节点混排，保持原始文档顺序
         self.void = void
         self.startend = startend
 
+    def append_text(self, data):
+        """追加文本节点，相邻文本合并为一段。"""
+        if not data:
+            return
+        if self.content and isinstance(self.content[-1], str):
+            self.content[-1] += data
+        else:
+            self.content.append(data)
+
+    def raw_text(self):
+        """按文档顺序递归拼接子树原始文本（不做空白归一化）。"""
+        parts = []
+        for item in self.content:
+            parts.append(item if isinstance(item, str) else item.raw_text())
+        return ''.join(parts)
+
     def text_content(self):
         """递归拼接整棵子树的文本（含子节点），用于标题判定。"""
-        parts = [self.text]
-        for child in self.children:
-            parts.append(child.text_content())
-        return _normalize_heading_text(''.join(parts))
+        return _normalize_heading_text(self.raw_text())
 
     def has_visual(self):
         """子树里是否还有图片这类视觉内容；用于标题清理时避免把图删成空标题。"""
         if self.tag == 'img':
             return True
-        return any(child.has_visual() for child in self.children)
+        return any(not isinstance(item, str) and item.has_visual() for item in self.content)
+
 
 
 class _TableRefCleaner(HTMLParser):
@@ -189,17 +202,17 @@ class _TableRefCleaner(HTMLParser):
     def handle_starttag(self, tag, attrs):
         parent = self._top()
         if tag in ('br', 'hr', 'wbr'):
-            parent.children.append(_Node(tag, attrs, void=True))
+            parent.content.append(_Node(tag, attrs, void=True))
             return
         if tag in ('img', 'source', 'track', 'embed', 'param', 'meta', 'link', 'base', 'input'):
-            parent.children.append(_Node(tag, attrs, void=True))
+            parent.content.append(_Node(tag, attrs, void=True))
             return
         node = _Node(tag, attrs)
-        parent.children.append(node)
+        parent.content.append(node)
         self.stack.append(node)
 
     def handle_startendtag(self, tag, attrs):
-        self._top().children.append(_Node(tag, attrs, void=True, startend=True))
+        self._top().content.append(_Node(tag, attrs, void=True, startend=True))
 
     def handle_endtag(self, tag):
         for position in range(len(self.stack) - 1, 0, -1):
@@ -212,7 +225,7 @@ class _TableRefCleaner(HTMLParser):
             data = _drop_table_refs(data)
             if not data:
                 return
-        self._top().text += data
+        self._top().append_text(data)
 
     # ---- 输出序列化 ----
     def _render_open(self, node):
@@ -237,17 +250,20 @@ class _TableRefCleaner(HTMLParser):
 
         if node.tag == '#root':
             # 根层裸文本按行判定尺码表标题：整行命中删除，行首是标题前缀则剥前缀。
-            if node.text and self.drop_headings:
-                kept_lines = []
-                for line in node.text.splitlines():
-                    cleaned = _clean_heading_text(line)
-                    if cleaned is None:
-                        continue
-                    kept_lines.append(cleaned)
-                node.text = '\n'.join(kept_lines)
-            out.append(node.text)
-            for child in node.children:
-                self._emit(child, out)
+            for item in node.content:
+                if isinstance(item, str):
+                    text = item
+                    if text and self.drop_headings:
+                        kept_lines = []
+                        for line in text.splitlines():
+                            cleaned = _clean_heading_text(line)
+                            if cleaned is None:
+                                continue
+                            kept_lines.append(cleaned)
+                        text = '\n'.join(kept_lines)
+                    out.append(text)
+                else:
+                    self._emit(item, out)
             return
 
         is_scope = node.tag in self.heading_scope_tags
@@ -257,19 +273,23 @@ class _TableRefCleaner(HTMLParser):
             if cleaned is None:
                 return
             if cleaned != content:
-                node.text = cleaned
-                node.children = []
+                node.content = [cleaned]
 
         out.append(self._render_open(node))
-        out.append(node.text)
-        for child in node.children:
-            self._emit(child, out)
+        for item in node.content:
+            if isinstance(item, str):
+                out.append(item)
+            else:
+                self._emit(item, out)
         out.append(f'</{node.tag}>')
 
     def get_html(self):
         out = []
-        for child in self.root.children:
-            self._emit(child, out)
+        for item in self.root.content:
+            if isinstance(item, str):
+                out.append(item)
+            else:
+                self._emit(item, out)
         return ''.join(out).strip()
 
 
@@ -301,13 +321,14 @@ def strip_made_sentences(text):
 class _Element:
     """未闭合元素：自己收集输出片段与子树文本，闭合时再决定保留还是丢弃。"""
 
-    __slots__ = ('tag', 'parts', 'text', 'closed', 'has_payload')
+    __slots__ = ('tag', 'parts', 'text', 'direct_text', 'closed', 'has_payload')
 
     def __init__(self, tag):
         """为单个元素初始化输出片段、子树文本、闭合标志和有效内容标志。"""
         self.tag = tag
         self.parts = []
-        self.text = []
+        self.text = []        # 子树文本（含子元素文本），用于整块判定（SKU / made in）
+        self.direct_text = []  # 仅自身直接承载的文本，用于解包判断
         self.closed = False
         self.has_payload = False
 
@@ -326,6 +347,16 @@ class CleanBodyHtmlParser(HTMLParser):
     }
     image_attrs = {'src'}
     table_structure_tags = {'table', 'colgroup', 'thead', 'tbody', 'tfoot', 'tr'}
+    # 无语义的包裹容器：自身不直接承载文本时，解包后把子元素提升到父层，
+    # 用于消除 <div><div>... 这类冗余嵌套。
+    unwrap_tags = {'div', 'section', 'article', 'header', 'footer', 'main', 'aside', 'figure'}
+    # 行内无语义标签：清洗后属性已全部去除，标签本身失去意义，无条件解包只留文本。
+    inline_unwrap_tags = {
+        'span', 'font', 'b', 'strong', 'em', 'i', 'u', 's', 'strike',
+        'small', 'big', 'sub', 'sup', 'abbr', 'label', 'mark',
+    }
+    # 内含 <br> 时拆成 <ul><li> 列表的块级容器（li/td/th 内的 <br> 不拆，避免非法嵌套）。
+    br_list_tags = {'p', 'div'}
 
     def __init__(self, *, keep_images=False, keep_tables=False):
         """根据图片与表格保留选项配置解析器，初始化元素栈、跳过栈和表格计数。"""
@@ -395,9 +426,40 @@ class CleanBodyHtmlParser(HTMLParser):
             if is_table_cell:
                 self._append_empty_frame(frame)
             return
+        # 行内无语义标签无条件解包：丢弃标签，只保留标签内文本与子元素内容。
+        if frame.tag in self.inline_unwrap_tags:
+            inner = frame.parts[1:-1] if frame.closed else frame.parts[1:]
+            self._current_parts().extend(inner)
+            if self.frames:
+                self.frames[-1].has_payload = True
+            text = self._current_text()
+            if text is not None:
+                text.extend(frame.text)
+            return
         if not frame.has_payload:
             if is_table_cell:
                 self._append_empty_frame(frame)
+            return
+        # 解包无语义容器：自身无直接文本时，丢弃自身标签、仅提升子元素内容。
+        if frame.tag in self.unwrap_tags and not self._has_direct_text(frame):
+            self._current_parts().extend(frame.parts[1:-1] if frame.closed else frame.parts[1:])
+            if self.frames:
+                self.frames[-1].has_payload = True
+            text = self._current_text()
+            if text is not None:
+                text.extend(frame.text)
+            return
+        # 块级元素内含 <br> 时，按 <br> 拆成 <ul><li> 列表。
+        # 仅 p/div 这类段落容器转换；li/td/th 等列表项与单元格内的 <br> 保留原样，
+        # 避免生成 <ul><ul> 或 <li> 内嵌列表的非法结构。
+        inner = frame.parts[1:-1] if frame.closed else frame.parts[1:]
+        if frame.tag in self.br_list_tags and any(part == '<br>' for part in inner):
+            self._current_parts().extend(self._br_to_list(inner))
+            if self.frames:
+                self.frames[-1].has_payload = True
+            text = self._current_text()
+            if text is not None:
+                text.extend(frame.text)
             return
         self._current_parts().extend(frame.parts)
         if self.frames:
@@ -405,6 +467,35 @@ class CleanBodyHtmlParser(HTMLParser):
         text = self._current_text()
         if text is not None:
             text.extend(frame.text)
+
+    @staticmethod
+    def _br_to_list(inner):
+        """把含 <br> 的内容片段按 <br> 切分成 <ul><li> 列表。
+
+        inner 是元素标签之间的 parts 列表（字符串与子标签混合），其中 <br>
+        以独立的 '<br>' 字符串出现。按 <br> 切分后，每个非空分段包成 <li>。
+        """
+        segments = [[]]
+        for part in inner:
+            if part == '<br>':
+                segments.append([])
+            else:
+                segments[-1].append(part)
+        items = []
+        for seg in segments:
+            text = ''.join(seg).strip()
+            if text:
+                items.append(f'<li>{text}</li>')
+        return [f'<ul>{"".join(items)}</ul>'] if items else []
+
+    @staticmethod
+    def _has_direct_text(frame):
+        """判断元素自身是否直接承载了非空白文本（区别于后代元素里的文本）。
+
+        纯包裹容器（如 <div><p>...</p></div>）自身不含直接文本，只有子元素里
+        才有文字，此时可安全解包；而 <div>标题</div> 这类直接含文本的容器不能解包。
+        """
+        return bool(frame.direct_text) and any(part.strip() for part in frame.direct_text)
 
     @staticmethod
     def _matches_text(text):
@@ -522,6 +613,8 @@ class CleanBodyHtmlParser(HTMLParser):
         text = self._current_text()
         if text is not None:
             text.append(data)
+        if self.frames:
+            self.frames[-1].direct_text.append(data)
         data = strip_made_sentences(data)
         if not data:
             return
@@ -685,11 +778,122 @@ def audit_html_structure(html):
         return False, [('parse-error', str(exc))]
 
 
+# 判定 <br> 是否处于块边界时使用的块级标签集合。
+_BR_BLOCK_TAGS = frozenset({
+    'address', 'article', 'aside', 'blockquote', 'dd', 'div', 'dl', 'dt',
+    'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5',
+    'h6', 'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section',
+    'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
+})
+# 这些空元素视为正文/视觉内容，<br> 相邻时不算多余。
+_BR_CONTENT_VOID_TAGS = frozenset({'img', 'video', 'iframe', 'object', 'embed', 'hr'})
+
+
+class _BrTokenParser(HTMLParser):
+    """把 HTML 拆成保留原始写法的 token 流，供多余 <br> 清理使用。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.tokens = []
+
+    def handle_starttag(self, tag, attrs):
+        raw = self.get_starttag_text() or f'<{tag}>'
+        self.tokens.append(('start', tag.lower(), raw))
+
+    def handle_startendtag(self, tag, attrs):
+        raw = self.get_starttag_text() or f'<{tag}/>'
+        self.tokens.append(('start', tag.lower(), raw))
+
+    def handle_endtag(self, tag):
+        self.tokens.append(('end', tag.lower(), f'</{tag}>'))
+
+    def handle_data(self, data):
+        self.tokens.append(('data', data, data))
+
+    def handle_entityref(self, name):
+        raw = f'&{name};'
+        self.tokens.append(('data', raw, raw))
+
+    def handle_charref(self, name):
+        raw = f'&#{name};'
+        self.tokens.append(('data', raw, raw))
+
+    def handle_comment(self, data):
+        self.tokens.append(('other', '', f'<!--{data}-->'))
+
+    def handle_decl(self, decl):
+        self.tokens.append(('other', '', f'<!{decl}>'))
+
+
+def _is_br_token(token):
+    return token[0] == 'start' and token[1] == 'br'
+
+
+def _br_side_has_content(tokens, index, step):
+    """从 <br> 向指定方向查找同一块内是否还有正文或视觉内容。"""
+    j = index + step
+    while 0 <= j < len(tokens):
+        kind, name, raw = tokens[j]
+        if kind == 'data':
+            if raw.strip():
+                return True
+            j += step
+            continue
+        if kind in ('start', 'end'):
+            if name in _BR_BLOCK_TAGS:
+                return False
+            if kind == 'start' and name in _BR_CONTENT_VOID_TAGS:
+                return True
+            j += step
+            continue
+        j += step
+    return False
+
+
+def strip_redundant_br(html):
+    """删除多余的 <br>：段首/段尾、块级标签边界处，以及连续重复的 <br>（只保留一个）。
+
+    文字之间用于换行的 <br> 保留。文本、实体和标签原始写法保持不变；解析异常时原样返回。
+    """
+    if not html:
+        return ''
+    text = str(html)
+    if '<br' not in text.lower():
+        return text
+    parser = _BrTokenParser()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception:
+        return text
+    # 先合并连续 <br>（中间仅空白视为连续），只留一个。
+    tokens = []
+    for token in parser.tokens:
+        if _is_br_token(token):
+            prev = len(tokens) - 1
+            while prev >= 0 and tokens[prev][0] == 'data' and not tokens[prev][2].strip():
+                prev -= 1
+            if prev >= 0 and _is_br_token(tokens[prev]):
+                del tokens[prev + 1:]
+                continue
+        tokens.append(token)
+    # 再删除处于段首/段尾或块级边界的 <br>。
+    kept = []
+    for i, token in enumerate(tokens):
+        if _is_br_token(token):
+            before = _br_side_has_content(tokens, i, -1)
+            after = _br_side_has_content(tokens, i, 1)
+            if not (before and after):
+                continue
+        kept.append(token[2])
+    return ''.join(kept)
+
+
 def clean_body_html(body_html, *, keep_images=False, keep_tables=False):
     """清理商品描述并返回结构合法的 HTML。
 
     流程：① HTML 结构清洗（去标签、去属性、删表情、规范空白）
-    → ② 表格引用清理 → ③ HTML 结构严格修复。
+    → ② 表格引用清理 → ③ HTML 结构严格修复 → ④ 删除多余的 <br>。
     图片、表格默认删除，开启后只保留指定属性。
     """
     if not body_html:
@@ -709,4 +913,4 @@ def clean_body_html(body_html, *, keep_images=False, keep_tables=False):
             parser.feed(without_refs)
             parser.close()
             html = parser.get_html()
-    return repair_html_structure(html)
+    return strip_redundant_br(repair_html_structure(html))

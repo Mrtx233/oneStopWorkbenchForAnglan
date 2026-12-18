@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """商品描述编辑器（tkinter 桌面版）。
 
-对 WooCommerce 商品 CSV 的 Description 列做：查看渲染、编辑源码、写回导出。
+读取 V2 商品汇总 JSON（商品记录列表），对每条记录的 `body_html` 做：
+查看渲染、编辑源码、批量处理、写回导出。
 - 左侧：商品列表（搜索 / 过滤），中间：HTML 源码编辑，右侧：HTML 近似渲染预览。
-- 导出由 Python 直接写文件（utf-8-sig + 26 列 + 原行序），彻底避开浏览器下载限制。
+- 导出由 Python 直接写文件（UTF-8 + 2 空格缩进），只改 `body_html`，其余字段原样保留。
 - 需要查看与浏览器完全一致的真实效果时，点“浏览器预览”生成临时 HTML 并用系统浏览器打开。
 
 渲染说明：tkinter 无 HTML 引擎，右侧用内置轻量渲染器把常见标签
@@ -11,7 +12,7 @@
 Text 的字体与缩进，做到“近似所见即所得”；精确效果以浏览器预览为准。
 """
 
-import csv
+import json
 import os
 import re
 import sys
@@ -34,16 +35,13 @@ from workbench_ui import (
 )
 
 from html_renderer import HtmlRenderer, build_browser_html
-from html_format import format_html, minify_html, normalize_html
+from html_format import format_html, normalize_html
 from batch_delete import (
     plain_text, segments_in_range, contains_key, remove_segments,
-    is_target_type, contains_keyword, remove_segments_containing,
+    contains_keyword, remove_segments_containing,
 )
 from batch_insert import normalize_block, append_content
-from product_attributes import attribute_columns, build_attribute_block, prepend_block
-
-# 提高 csv 单字段上限，描述最长约 1.3 万字符，默认 131072 足够，这里显式放大以防万一。
-csv.field_size_limit(10 * 1024 * 1024)
+from product_attributes import option_attribute_pairs, build_attribute_block, prepend_block
 
 class DescriptionEditor(tk.Tk):
     def __init__(self):
@@ -59,13 +57,7 @@ class DescriptionEditor(tk.Tk):
         self._style_treeview()
 
         # ---- 状态 ----
-        self.header = []
-        self.rows = []
-        self.desc_idx = -1
-        self.sku_idx = -1
-        self.name_idx = -1
-        self.type_idx = -1   # Type 列索引；<0 表示 CSV 无该列，批量检查退回扫描全部行
-        self.attr_cols = []  # [(Attribute N name 列索引, Attribute N value(s) 列索引), ...]
+        self.rows = []       # 商品记录列表；每条为 JSON 对象，描述字段为 body_html
         self.file_path = ""
         self.current = -1
         self.dirty = False
@@ -101,13 +93,38 @@ class DescriptionEditor(tk.Tk):
         st.map("Treeview", background=[("selected", SELECTION)],
                foreground=[("selected", SELECTION_FG)])
 
+    # ---- 记录字段访问（JSON 记录） ----
+    @staticmethod
+    def _desc(r):
+        """商品描述：JSON 记录的 body_html 字段。"""
+        return str(r.get("body_html") or "")
+
+    @staticmethod
+    def _set_desc(r, value):
+        """写回 body_html 字段。"""
+        r["body_html"] = value
+
+    @staticmethod
+    def _title(r):
+        """商品名称：JSON 记录的 title 字段。"""
+        return str(r.get("title") or "")
+
+    @staticmethod
+    def _ident(r):
+        """列表显示的短标识：优先取 md5 前 8 位，其次取 URL 末段。"""
+        md5 = str(r.get("md5") or "").strip()
+        if md5:
+            return md5[:8]
+        url = str(r.get("url") or "").strip()
+        return url.rstrip("/").rsplit("/", 1)[-1] if url else ""
+
     def _build_ui(self):
         # 顶部工具栏
         bar = ttk.Frame(self, padding=(12, 10))
         bar.pack(fill="x")
-        ttk.Button(bar, text="打开 CSV", command=self.open_file).pack(side="left")
+        ttk.Button(bar, text="打开 JSON", command=self.open_file).pack(side="left")
         ttk.Button(bar, text="保存修改", style="Primary.TButton", command=self.save_current).pack(side="left", padx=6)
-        ttk.Button(bar, text="导出 CSV", command=self.export_csv).pack(side="left")
+        ttk.Button(bar, text="导出 JSON", command=self.export_json).pack(side="left")
         ttk.Label(bar, text="匹配", style="Muted.TLabel").pack(side="left", padx=(10, 2))
         self.cmb_match_mode = ttk.Combobox(bar, textvariable=self.match_mode,
                                            values=("整句", "关键词"), state="readonly", width=6)
@@ -147,11 +164,11 @@ class DescriptionEditor(tk.Tk):
 
         tree_frame = ttk.Frame(left)
         tree_frame.pack(fill="both", expand=True)
-        cols = ("sku", "name", "len", "flag")
+        cols = ("id", "name", "len", "flag")
         self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="browse")
-        for key, text, width in [("sku", "SKU", 118), ("name", "名称", 120), ("len", "字数", 46), ("flag", "", 26)]:
+        for key, text, width in [("id", "ID", 84), ("name", "标题", 170), ("len", "字数", 46), ("flag", "", 26)]:
             self.tree.heading(key, text=text)
-            self.tree.column(key, width=width, anchor="w" if key in ("sku", "name") else "center",
+            self.tree.column(key, width=width, anchor="w" if key in ("id", "name") else "center",
                              stretch=(key == "name"))
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
@@ -228,14 +245,16 @@ class DescriptionEditor(tk.Tk):
         out = []
         q = self.query.strip().lower()
         for i, r in enumerate(self.rows):
-            if self.filter_mode == "desc" and not str(r[self.desc_idx] or "").strip():
+            if self.filter_mode == "desc" and not self._desc(r).strip():
                 continue
             if self.filter_mode == "changed" and i not in self.changed:
                 continue
             if q:
-                sku = str(r[self.sku_idx] or "").lower()
-                name = str(r[self.name_idx] or "").lower()
-                if q not in sku and q not in name:
+                haystack = " ".join((
+                    self._title(r), str(r.get("url") or ""),
+                    str(r.get("fennei") or ""), str(r.get("md5") or ""),
+                )).lower()
+                if q not in haystack:
                     continue
             out.append(i)
         return out
@@ -247,11 +266,11 @@ class DescriptionEditor(tk.Tk):
         self.lbl_listmeta.configure(text=f"{len(self.visible)} 条")
         for i in self.visible:
             r = self.rows[i]
-            sku = str(r[self.sku_idx] or "(无 SKU)")
-            name = str(r[self.name_idx] or "")
-            length = len(str(r[self.desc_idx] or ""))
+            ident = self._ident(r) or "(无 ID)"
+            name = self._title(r)
+            length = len(self._desc(r))
             flag = "●" if i in self.changed else ""
-            self.tree.insert("", "end", iid=str(i), values=(sku, name, length, flag))
+            self.tree.insert("", "end", iid=str(i), values=(ident, name, length, flag))
         if self.current >= 0:
             self.tree.selection_set(str(self.current))
             self.tree.see(str(self.current))
@@ -275,7 +294,7 @@ class DescriptionEditor(tk.Tk):
             self.save_current()
         self.current = i
         r = self.rows[i]
-        raw = str(r[self.desc_idx] or "")
+        raw = self._desc(r)
         normalized = normalize_html(raw)
         # 读出时先规整为紧凑单行，再格式化为多行便于阅读与编辑；写回时统一规整为单行。
         val = format_html(normalized)
@@ -288,7 +307,7 @@ class DescriptionEditor(tk.Tk):
         self._loading = False
         self.dirty = False
         self.lbl_srcmeta.configure(text=f"显示 {len(val)} 字符 · 写回 {len(normalized)} 字符")
-        self.lbl_current.configure(text=f"当前: {r[self.sku_idx] or '—'}")
+        self.lbl_current.configure(text=f"当前: {self._title(r) or self._ident(r) or '—'}")
         self.render_preview(val)
         self._update_state()
 
@@ -309,9 +328,9 @@ class DescriptionEditor(tk.Tk):
     def save_current(self):
         if self.current < 0 or not self.dirty:
             return
-        # 编辑区是格式化后的多行文本，写回时统一规整为紧凑单行，保证 CSV 里仍是规范的原始一行。
+        # 编辑区是格式化后的多行文本，写回时统一规整为紧凑单行，写入记录的 body_html。
         compact = normalize_html(self.src.get("1.0", "end-1c"))
-        self.rows[self.current][self.desc_idx] = compact
+        self._set_desc(self.rows[self.current], compact)
         self.changed.add(self.current)
         self.dirty = False
         self._update_state()
@@ -417,10 +436,9 @@ class DescriptionEditor(tk.Tk):
             self.match_mode_value = "keyword"
             self.match_keyword = keyword
             self.match_keys = []
-            # 命中条件：仅 variable/simple，且描述里存在纯文本包含关键词的段（忽略大小写）。
+            # 命中条件：描述里存在纯文本包含关键词的段（忽略大小写）。
             hits = [i for i, r in enumerate(self.rows)
-                    if (self.type_idx < 0 or is_target_type(r[self.type_idx]))
-                    and contains_keyword(r[self.desc_idx], keyword)]
+                    if contains_keyword(self._desc(r), keyword)]
             self.match_hits = hits
             if not hits:
                 messagebox.showinfo(
@@ -436,11 +454,9 @@ class DescriptionEditor(tk.Tk):
         self.match_mode_value = "sentence"
         self.match_keyword = ""
         self.match_keys = keys
-        # 命中条件：① 仅统计 variable / simple 类型（有 Type 列时），
-        # ② 描述里含全部选中段（纯文本比对，忽略 <br>/<span> 差异）。
+        # 命中条件：描述里含全部选中段（纯文本比对，忽略 <br>/<span> 差异）。
         hits = [i for i, r in enumerate(self.rows)
-                if (self.type_idx < 0 or is_target_type(r[self.type_idx]))
-                and all(contains_key(r[self.desc_idx], k) for k in keys)]
+                if all(contains_key(self._desc(r), k) for k in keys)]
         self.match_hits = hits
         if not hits:
             messagebox.showinfo(
@@ -494,13 +510,13 @@ class DescriptionEditor(tk.Tk):
             self.match_vars[i] = var
             row = ttk.Frame(inner, padding=(4, 6))
             row.pack(fill="x")
-            sku = str(r[self.sku_idx] or "—")
-            name = str(r[self.name_idx] or "")
+            ident = self._ident(r) or "—"
+            name = self._title(r)
             tag = "（当前）" if i == self.current else ""
             ttk.Checkbutton(row, variable=var).pack(side="left")
             info = ttk.Frame(row)
             info.pack(side="left", fill="x", expand=True, padx=(8, 0))
-            ttk.Label(info, text=f"{sku}  {name}{tag}", style="Section.TLabel").pack(anchor="w")
+            ttk.Label(info, text=f"{name}  {ident}{tag}", style="Section.TLabel").pack(anchor="w")
 
         btns = ttk.Frame(dlg, padding=(14, 12))
         btns.pack(fill="x", side="bottom")
@@ -527,7 +543,7 @@ class DescriptionEditor(tk.Tk):
         removed_rows = 0
         removed_segs = 0
         for i in targets:
-            raw = str(self.rows[i][self.desc_idx] or "")
+            raw = self._desc(self.rows[i])
             if keyword_mode:
                 new, n_total = remove_segments_containing(raw, keyword)
             else:
@@ -537,14 +553,14 @@ class DescriptionEditor(tk.Tk):
                     new, n = remove_segments(new, key)
                     n_total += n
             if n_total:
-                self.rows[i][self.desc_idx] = normalize_html(new)
+                self._set_desc(self.rows[i], normalize_html(new))
                 self.changed.add(i)
                 removed_rows += 1
                 removed_segs += n_total
         dlg.destroy()
         # 当前行若被删除，刷新源码与预览，避免显示旧内容。
         if self.current in targets:
-            raw = str(self.rows[self.current][self.desc_idx] or "")
+            raw = self._desc(self.rows[self.current])
             val = format_html(normalize_html(raw))
             self._loading = True
             self.src.configure(state="normal")
@@ -568,11 +584,11 @@ class DescriptionEditor(tk.Tk):
     # 批量新增描述内容
     # ------------------------------------------------------------------
     def batch_insert(self):
-        """弹出输入框，把输入内容追加到全部 variable/simple 商品描述末尾。"""
+        """弹出输入框，把输入内容追加到全部商品描述末尾。"""
         if self.dirty:
             self.save_current()
         if not self.rows:
-            messagebox.showinfo("批量新增", "请先打开一个商品 CSV。")
+            messagebox.showinfo("批量新增", "请先打开一个商品 JSON。")
             return
         dlg = tk.Toplevel(self)
         dlg.title("批量新增描述")
@@ -587,7 +603,7 @@ class DescriptionEditor(tk.Tk):
                       selectforeground=SELECTION_FG, font=(self.FONT_MONO, 11),
                       relief="flat", padx=10, pady=8)
         box.pack(fill="both", expand=True, padx=14)
-        ttk.Label(dlg, text="将追加到全部 variable / simple 商品描述末尾（已含该内容的自动跳过）",
+        ttk.Label(dlg, text="将追加到全部商品描述末尾（已含该内容的自动跳过）",
                   style="Muted.TLabel", wraplength=600).pack(anchor="w", padx=14, pady=(6, 4))
         btns = ttk.Frame(dlg, padding=(14, 12))
         btns.pack(fill="x")
@@ -604,13 +620,10 @@ class DescriptionEditor(tk.Tk):
         added = skipped = 0
         touched = set()
         for i, r in enumerate(self.rows):
-            # 仅处理 variable / simple（无 Type 列时退回全部行）
-            if self.type_idx >= 0 and not is_target_type(r[self.type_idx]):
-                continue
-            raw = str(r[self.desc_idx] or "")
+            raw = self._desc(r)
             new, ok = append_content(raw, block)
             if ok:
-                r[self.desc_idx] = new
+                self._set_desc(r, new)
                 self.changed.add(i)
                 touched.add(i)
                 added += 1
@@ -619,7 +632,7 @@ class DescriptionEditor(tk.Tk):
         dlg.destroy()
         # 当前行若被改动，刷新源码与预览，避免显示旧内容。
         if self.current in touched:
-            raw = str(self.rows[self.current][self.desc_idx] or "")
+            raw = self._desc(self.rows[self.current])
             val = format_html(normalize_html(raw))
             self._loading = True
             self.src.configure(state="normal")
@@ -641,37 +654,28 @@ class DescriptionEditor(tk.Tk):
     # 一键添加商品属性
     # ------------------------------------------------------------------
     def add_product_attributes(self):
-        """给全部 variable/simple 商品描述最前面插入 Name + Attribute 属性列表（不去重）。"""
+        """给全部商品描述最前面插入 Name + options 属性列表（不去重）。"""
         if self.dirty:
             self.save_current()
         if not self.rows:
-            messagebox.showinfo("一键添加属性", "请先打开一个商品 CSV。")
-            return
-        if not self.attr_cols:
-            messagebox.showinfo("一键添加属性", "当前 CSV 中没有 Attribute 列，无法生成属性列表。")
+            messagebox.showinfo("一键添加属性", "请先打开一个商品 JSON。")
             return
         added = 0
         touched = set()
         for i, r in enumerate(self.rows):
-            # 仅处理 variable / simple（无 Type 列时退回全部行）
-            if self.type_idx >= 0 and not is_target_type(r[self.type_idx]):
-                continue
-            name = str(r[self.name_idx] or "") if 0 <= self.name_idx < len(r) else ""
-            pairs = []
-            for ni, vi in self.attr_cols:
-                pairs.append((r[ni] if ni < len(r) else "",
-                              r[vi] if vi < len(r) else ""))
+            name = self._title(r)
+            pairs = option_attribute_pairs(r.get("options"))
             block = build_attribute_block(name, pairs)
             if not block:
                 continue
-            raw = str(r[self.desc_idx] or "")
-            r[self.desc_idx] = prepend_block(raw, block)
+            raw = self._desc(r)
+            self._set_desc(r, prepend_block(raw, block))
             self.changed.add(i)
             touched.add(i)
             added += 1
         # 当前行若被改动，刷新源码与预览，避免显示旧内容。
         if self.current in touched:
-            raw = str(self.rows[self.current][self.desc_idx] or "")
+            raw = self._desc(self.rows[self.current])
             val = format_html(normalize_html(raw))
             self._loading = True
             self.src.configure(state="normal")
@@ -693,35 +697,25 @@ class DescriptionEditor(tk.Tk):
     def open_file(self):
         if self.dirty and not messagebox.askyesno("未保存", "当前有未保存的修改，打开新文件会丢失，确定继续吗？"):
             return
-        path = filedialog.askopenfilename(title="选择商品 CSV", filetypes=[("CSV 文件", "*.csv"), ("所有文件", "*.*")])
+        path = filedialog.askopenfilename(
+            title="选择商品 JSON",
+            filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+        )
         if not path:
             return
         try:
-            with open(path, "r", encoding="utf-8-sig", newline="") as f:
-                grid = list(csv.reader(f))
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
         except Exception as e:
             messagebox.showerror("读取失败", str(e))
             return
-        if not grid:
-            messagebox.showerror("错误", "文件为空或无法解析")
+        if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
+            messagebox.showerror("错误", "JSON 格式不对：应为商品记录列表（对象数组）")
             return
-        header = grid[0]
-        rows = grid[1:]
-        desc = self._find_col(header, "description")
-        if desc < 0:
-            messagebox.showerror("错误", "未找到 Description 列。\n表头：" + " | ".join(header))
+        if not data:
+            messagebox.showerror("错误", "JSON 中没有商品记录")
             return
-        self.header = header
-        self.rows = rows
-        self.desc_idx = desc
-        self.sku_idx = self._find_col(header, "sku")
-        self.name_idx = self._find_col(header, "name")
-        self.type_idx = self._find_col(header, "type")
-        self.attr_cols = attribute_columns(header)
-        if self.sku_idx < 0:
-            self.sku_idx = 0
-        if self.name_idx < 0:
-            self.name_idx = min(1, len(header) - 1)
+        self.rows = data
         self.file_path = path
         self.current = -1
         self.dirty = False
@@ -732,14 +726,10 @@ class DescriptionEditor(tk.Tk):
         self._update_filter_buttons()
 
         self.lbl_file.configure(text=Path(path).name)
-        with_desc = sum(1 for r in rows if str(r[desc] or "").strip())
-        if self.type_idx >= 0:
-            target_desc = sum(1 for r in rows
-                              if is_target_type(r[self.type_idx]) and str(r[desc] or "").strip())
-            scope = f" · 可统计(variable/simple) {target_desc} 条"
-        else:
-            scope = " · 无 Type 列，批量检查扫描全部"
-        self.lbl_stat.configure(text=f"共 {len(rows)} 行 · 有描述 {with_desc} 条{scope} · {len(header)} 列")
+        with_desc = sum(1 for r in self.rows if self._desc(r).strip())
+        missing_body = sum(1 for r in self.rows if "body_html" not in r)
+        extra = f" · 缺 body_html {missing_body} 条" if missing_body else ""
+        self.lbl_stat.configure(text=f"共 {len(self.rows)} 条 · 有描述 {with_desc} 条{extra}")
         self.src.configure(state="disabled")
         self.src.delete("1.0", "end")
         self.render_preview("")
@@ -749,38 +739,30 @@ class DescriptionEditor(tk.Tk):
         if self.visible:
             self.load_row(self.visible[0])
 
-    @staticmethod
-    def _find_col(header, wanted):
-        for i, name in enumerate(header):
-            if str(name).strip().lower() == wanted:
-                return i
-        return -1
-
-    def export_csv(self):
+    def export_json(self):
         if not self.rows:
             return
         if self.dirty:
             self.save_current()
         base = Path(self.file_path).name
-        base = re.sub(r"\.csv$", "", base, flags=re.I) if base else "description"
+        base = re.sub(r"\.json$", "", base, flags=re.I) if base else "description"
         d = datetime.now()
         stamp = f"{d:%Y%m%d_%H%M%S}"
         path = filedialog.asksaveasfilename(
-            title="导出 CSV", defaultextension=".csv",
-            filetypes=[("CSV 文件", "*.csv")],
-            initialfile=f"{base}_edited_{stamp}.csv",
+            title="导出 JSON", defaultextension=".json",
+            filetypes=[("JSON 文件", "*.json")],
+            initialfile=f"{base}_edited_{stamp}.json",
         )
         if not path:
             return
         try:
-            # 导出前统一规整所有非空描述为紧凑单行 HTML，消除历史遗留的换行/Tab 缩进。
+            # 导出前统一规整所有非空 body_html 为紧凑单行 HTML，消除历史遗留的换行/Tab 缩进。
             for row in self.rows:
-                if self.desc_idx < len(row) and str(row[self.desc_idx] or "").strip():
-                    row[self.desc_idx] = normalize_html(row[self.desc_idx])
-            with open(path, "w", encoding="utf-8-sig", newline="") as f:
-                w = csv.writer(f, lineterminator="\r\n")
-                w.writerow(self.header)
-                w.writerows(self.rows)
+                raw = row.get("body_html")
+                if isinstance(raw, str) and raw.strip():
+                    row["body_html"] = normalize_html(raw)
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(self.rows, f, ensure_ascii=False, indent=2)
         except Exception as e:
             messagebox.showerror("导出失败", str(e))
             return
