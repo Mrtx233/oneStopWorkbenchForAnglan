@@ -2,7 +2,6 @@
 import re
 from html import escape
 from html.parser import HTMLParser
-from common.description_policy import strip_description_policy
 
 
 EMOJI_PATTERN = re.compile(
@@ -552,23 +551,156 @@ class CleanBodyHtmlParser(HTMLParser):
             self._absorb(self.frames.pop())
         return ''.join(self.parts).strip()
 
-def clean_body_html(body_html, *, keep_images=False, keep_tables=False):
-    """清理商品描述中的店铺文案、货号、链接及多媒体，返回可用于商品详情的 HTML。
+# 结构修复用的空元素：这些标签没有结束标签，闭合它们只会破坏 structure。
+STRUCTURE_VOID_TAGS = frozenset({
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+    'link', 'meta', 'param', 'source', 'track', 'wbr',
+})
+# HTML 允许的省略结束标签：同名新标签开始时先自动闭合前一个，避免 <p><p> 这类非法嵌套。
+STRUCTURE_AUTO_CLOSE_TAGS = frozenset({
+    'p', 'li', 'dt', 'dd', 'td', 'th', 'tr', 'thead', 'tbody', 'tfoot', 'option',
+})
 
-    默认删除图片和表格。开启保留后，图片只保留 src，表格保留行列结构。实际删表后才清理悬空引用。
+
+def _render_start_tag(tag, attrs, self_closing=False):
+    """把解析得到的标签与属性还原成字符串，属性值按引号规则转义。"""
+    pieces = []
+    for name, value in attrs:
+        if value is None:
+            pieces.append(f' {name}')
+        else:
+            pieces.append(f' {name}="{escape(value, quote=True)}"')
+    inner = ''.join(pieces)
+    return f'<{tag}{inner}/>' if self_closing else f'<{tag}{inner}>'
+
+
+class _StructureRepair(HTMLParser):
+    """用显式栈修复 HTML：补全缺失结束标签、丢弃多余结束标签、纠正交叉嵌套。
+
+    只改标签结构，不动文本和实体；修复动作记录在 issues 中，便于审查与测试。
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.parts = []
+        self.stack = []
+        self.issues = []
+
+    def _close_top(self):
+        """闭合栈顶标签并输出结束标签。"""
+        tag = self.stack.pop()
+        self.parts.append(f'</{tag}>')
+
+    def _close_through(self, tag, *, note=True):
+        """闭合到指定标签为止；指定标签不在栈中时返回 False。"""
+        if tag not in self.stack:
+            return False
+        while self.stack and self.stack[-1] != tag:
+            if note:
+                self.issues.append(('crossed-open', self.stack[-1]))
+            self._close_top()
+        if self.stack:
+            self._close_top()
+        return True
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in STRUCTURE_AUTO_CLOSE_TAGS and tag in self.stack:
+            self._close_through(tag, note=False)
+        if tag in STRUCTURE_VOID_TAGS:
+            self.parts.append(_render_start_tag(tag, attrs))
+            return
+        self.stack.append(tag)
+        self.parts.append(_render_start_tag(tag, attrs))
+
+    def handle_startendtag(self, tag, attrs):
+        tag = tag.lower()
+        self.parts.append(_render_start_tag(
+            tag, attrs, self_closing=tag not in STRUCTURE_VOID_TAGS))
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in STRUCTURE_VOID_TAGS:
+            self.issues.append(('void-end', tag))
+            return
+        if not self.stack:
+            self.issues.append(('stray-end', tag))
+            return
+        if self.stack[-1] == tag:
+            self._close_top()
+            return
+        if tag in self.stack:
+            self.issues.append(('crossed-end', tag))
+            self._close_through(tag)
+        else:
+            self.issues.append(('stray-end', tag))
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_entityref(self, name):
+        self.parts.append(f'&{name};')
+
+    def handle_charref(self, name):
+        self.parts.append(f'&#{name};')
+
+    def handle_comment(self, data):
+        self.parts.append(f'<!--{data}-->')
+
+    def handle_decl(self, decl):
+        self.parts.append(f'<!{decl}>')
+
+    def result(self):
+        """补齐所有未闭合标签，返回结构合法的 HTML。"""
+        while self.stack:
+            self.issues.append(('unclosed', self.stack[-1]))
+            self._close_top()
+        return ''.join(self.parts)
+
+
+def repair_html_structure(html):
+    """严格修复 HTML 结构，保证标签成对且嵌套合法；解析异常时原样返回。"""
+    if not html:
+        return ''
+    text = str(html)
+    repair = _StructureRepair()
+    try:
+        repair.feed(text)
+        repair.close()
+        return repair.result()
+    except Exception:
+        return text
+
+
+def audit_html_structure(html):
+    """审查 HTML 结构，返回 (是否合法, 问题列表)；只读，不修改输入。"""
+    checker = _StructureRepair()
+    try:
+        checker.feed(str(html or ''))
+        checker.close()
+        issues = list(checker.issues)
+        issues.extend(('unclosed', tag) for tag in reversed(checker.stack))
+        return (not issues), issues
+    except Exception as exc:
+        return False, [('parse-error', str(exc))]
+
+
+def clean_body_html(body_html, *, keep_images=False, keep_tables=False):
+    """清理商品描述并返回结构合法的 HTML。
+
+    流程：① HTML 结构清洗（去标签、去属性、删表情、规范空白）
+    → ② 表格引用清理 → ③ HTML 结构严格修复。
+    图片、表格默认删除，开启后只保留指定属性。
     """
     if not body_html:
         return ''
-    # 邮箱/外站链接在 a 标签被基础清洗丢弃前，先删除其所在整段，避免留下客服残句。
-    prepared = strip_description_policy(str(body_html))
+    html = str(body_html)
     parser = CleanBodyHtmlParser(keep_images=keep_images, keep_tables=keep_tables)
-    parser.feed(prepared)
+    parser.feed(html)
     parser.close()
     html = parser.get_html()
-    # 删过表格或图片才删指向它们的句子；普通描述中的 size chart 用词不受影响。
     refs_dirty = parser.removed_tables > 0 or parser.removed_images > 0
-    # 关闭表格保留（默认）时，即使源描述没有 <table>，也清理孤立的尺码表标题，
-    # 覆盖“尺码表是图片”或“只有标题没有表”的情况；保留表格时标题作为表的标签保留。
+    # 关闭表格保留（默认）时，即使源描述没有 <table>，也清理孤立的尺码表标题。
     drop_headings = not keep_tables
     if refs_dirty or drop_headings:
         without_refs = strip_table_references(html, drop_refs=refs_dirty, drop_headings=drop_headings)
@@ -577,10 +709,4 @@ def clean_body_html(body_html, *, keep_images=False, keep_tables=False):
             parser.feed(without_refs)
             parser.close()
             html = parser.get_html()
-    without_policy = strip_description_policy(html, clear_policy_only=False)
-    if without_policy != html:
-        parser = CleanBodyHtmlParser(keep_images=keep_images, keep_tables=keep_tables)
-        parser.feed(without_policy)
-        parser.close()
-        return strip_description_policy(parser.get_html(), clear_policy_only=False)
-    return html
+    return repair_html_structure(html)

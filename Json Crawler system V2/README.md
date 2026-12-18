@@ -185,18 +185,16 @@ images, option_counts, options
 
 ### 描述 `body_html` 清洗
 
-描述经过来源与政策过滤、HTML 结构清理、空标签整理和重复内容处理。图片、表格是否保留只控制相应资源，不会绕过以下清洗：
+描述清洗按固定顺序执行三步：① **HTML 结构清洗**（去标签、去属性、删表情、规范空白）→ ② **表格引用清理** → ③ **HTML 结构严格审查与自动修复**。政策文案与货号过滤已移除，物流、退款、促销等文案会保留在描述中。图片、表格是否保留只控制相应资源，不会绕过以下清洗：
 
 - 删除 `<a>` 链接及其内部内容、视频/iframe/object、脚本/样式/隐藏容器、HTML 注释和无正文意义的资源标签。
-- 删除来源货号与供应商字段；识别 SKU 和指定格式的 Product ID、SPU、Article number 等。部分字段名与编号可跨 `<b>`、`<span>` 等行内标签匹配。
-- 按段落、裸文本行或标题层级删除物流、清关、追踪、退换退款、支付、隐私安全、联系方式、引流和店铺促销/导航文案。命中范围取决于元素与标题层级，不总是只删除单个关键词。
-- 以 `Made in` 开头的产地句可单独去除；句中普通商品描述如 `This dress is made in Italy` 不因这段词组而自动删句。SKU 规则则可能使命中元素整块删除。
-- 含 `<br>` 且同时含政策词和商品信息线索的特定混合段落可以拆段处理；包含 `@` 的段落不会应用这一拆段路径。政策标题之后的无关键词正文也可能随整节被跳过，直到允许恢复的商品标题。
-- 没有有效商品信息的 FAQ / 纯政策描述可被清空。重复段落和详情块通常只保留首份；表格内部的重复行、单元格不按普通段落去重。
+- 含 SKU 标识的元素整块删除；以 `Made in` 开头的产地句单独去除，句中普通商品描述如 `This dress is made in Italy` 不因这段词组而自动删句。
 - 删除表格后才额外清理指向该表的悬空句子和纯尺码表标题。开启表格保留后会保留结构和空的 `td` / `th`；表格内仅保留 `colspan`、`rowspan`、`span` 等指定结构属性，其他样式属性仍会剥离。
 - 文本中 Emoji、组合表情标记及非 BMP 字符会被删除；一般有效标签仅保留层级，普通标签的 `class`、`style`、`id` 等属性会去掉。无有效内容的普通空标签及因此变空的祖先标签会移除。
 
-完整的残留扫描词表为 `common/description_policy.py` 的 `DESCRIPTION_KEYWORDS`，当前共 53 项。`scan_description_keywords()` 是可单独调用的检查函数，阶段 02 不把扫描计数写入商品汇总。`Article` 标签名会剥离而保留内部商品正文。描述图或表曾被删除后，改为保留需要补采；从保留改为删除可直接重洗已有描述。
+第 ③ 步的结构修复用显式标签栈保证输出 HTML **标签严格成对、嵌套合法**：补全缺失的结束标签、丢弃多余的结束标签、把交叉嵌套纠正为正确嵌套；`br`、`img` 等空元素不会被补上结束标签，`<p>`、`<li>`、`<td>` 等可省略结束标签在同名新标签开始时自动闭合。文本与 HTML 实体原样保留，不因修复而改写正文。`common/description_html.py` 的 `repair_html_structure()` 执行修复，`audit_html_structure()` 可只读审查结构是否合法。
+
+描述图或表曾被删除后，改为保留需要补采；从保留改为删除可直接重洗已有描述。
 
 > 项目目录中的《第一阶段与第二阶段数据清洗明细.xlsx》另列了逐条规则、触发条件、源码行号和离线样例。该 Excel 是参考文档，不是采集流程自动生成的产物。
 
@@ -412,7 +410,7 @@ Json Crawler system V2/
 - `app/url_utils.py`：统一 URL 横杠及路径、查询、锚点编码。
 - `common/product_model.py`：Product / OptionDimension 数据模型、字段校验和汇总记录清洗。
 - `common/option_values.py`、`product_text.py`：选项、尺码、商品标题与分类清洗。
-- `common/description_html.py`、`description_policy.py`：HTML 描述、来源编号、政策和引流内容过滤。
+- `common/description_html.py`、`description_policy.py`：HTML 结构清洗、表格引用清理，以及 `body_html` 结构修复（`repair_html_structure` / `audit_html_structure`）；`description_policy.py` 保留但不再参与描述清洗流程。
 - `common/price_fallback.py`：缺失售价与划线价互补。
 - `common/atomic_io.py`：同目录临时文件及原子替换工具。
 - `stages/collect/collector.py`、`file_utils.py`：分类解析、分页、链接提取、去重、历史合并。

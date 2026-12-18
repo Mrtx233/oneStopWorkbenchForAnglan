@@ -244,3 +244,14 @@ def minify_html(html):
     except Exception:
         # 兜底：非解析式地移除换行+行首缩进，尽量还原单行。
         return _re.sub(r"\r?\n[ \t]*", "", html)
+
+
+def normalize_html(html):
+    """把描述 HTML 规整为统一的紧凑单行形式（先格式化重排，再压缩回单行）。
+
+    用于消除粘贴 HTML 自带的换行、Tab 缩进等空白，使描述与其余商品一致；
+    对原本规范的单行 HTML 幂等（format → minify 可逆），解析异常时退回 minify 兜底。
+    """
+    if not html:
+        return ""
+    return minify_html(format_html(str(html)))
