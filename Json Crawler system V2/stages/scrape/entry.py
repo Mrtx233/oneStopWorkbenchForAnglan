@@ -58,6 +58,7 @@ def run(settings, stop, emit):
             use_standard_sizes=settings.get('use_standard_sizes', False),
             keep_description_images=settings.get('keep_description_images', False),
             keep_description_tables=settings.get('keep_description_tables', False),
+            description_to_ul=settings.get('description_to_ul', False),
             browser_path=settings.get('browser_path') or None,
         ).run()
     except Exception as exc:

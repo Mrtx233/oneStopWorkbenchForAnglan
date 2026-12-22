@@ -110,12 +110,14 @@ def filter_gallery_images(images, skip_positions, color_urls):
 
 
 def parse_product_object(data, *, url, title, fennei, skip_positions=None, currency="", use_standard_sizes=True,
-                  keep_description_images=False, keep_description_tables=False, md5="", project_dir=None):
+                  keep_description_images=False, keep_description_tables=False, md5="", project_dir=None,
+                  description_to_ul=False):
     """将 Shopify 商品解析为 Product，保留分类、链接标识和各选项的明细。
 
     分别取变体售价与划线价的众数并互补缺失值，按商品数据、传入币种、店铺接口
     的顺序确定币种，再尝试换算为美元。每种颜色取首张可匹配的变体图，
     从相册中排除颜色图和指定位置的图片，并按设置处理尺码和商品描述。
+    描述按原有四步清洗，description_to_ul 开启后再把全部文本提取为无序列表。
     """
     product = clean_product_option_values(data["product"])
     variants = product.get("variants") or []
@@ -179,6 +181,7 @@ def parse_product_object(data, *, url, title, fennei, skip_positions=None, curre
         size_mode=size_mode if "Size" in by_name else "",
         description_image_mode="keep" if keep_description_images else "remove",
         description_table_mode="keep" if keep_description_tables else "remove",
+        description_ul_mode="on" if description_to_ul else "off",
         md5=md5,
     )
 

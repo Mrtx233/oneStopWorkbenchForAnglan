@@ -58,17 +58,21 @@ def read_targets_from_json(filepath):
     return targets
 
 
-def save_json(data, output_path, *, keep_description_images=None, keep_description_tables=None):
+def save_json(data, output_path, *, keep_description_images=None, keep_description_tables=None,
+              description_to_ul=None):
     """按描述保留策略整理单条商品或商品列表，写入临时文件后原子替换汇总 JSON。"""
     def prepared_record(record):
         """复用已有 Product 或从字典构造商品，按描述策略返回字典，其他类型原样返回。"""
         if isinstance(record, Product):
-            return record.apply_policy(keep_description_images, keep_description_tables).to_dict()
+            return record.apply_policy(
+                keep_description_images, keep_description_tables, description_to_ul,
+            ).to_dict()
         if not isinstance(record, dict):
             return record
         return Product.from_dict(
             record, keep_images=keep_description_images,
             keep_tables=keep_description_tables,
+            description_ul=description_to_ul,
         ).to_dict()
 
     payload = [prepared_record(record) for record in data] if isinstance(data, list) else prepared_record(data)

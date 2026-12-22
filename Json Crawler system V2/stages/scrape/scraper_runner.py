@@ -32,7 +32,7 @@ class ScraperRunner:
                  on_file_status: Optional[FileStatusCallback] = None,
                  on_progress: Optional[ProgressCallback] = None,
                  skip_positions=None, use_standard_sizes=True, keep_description_images=False,
-                 keep_description_tables=False, browser_path=None):
+                 keep_description_tables=False, browser_path=None, description_to_ul=False):
         """记录输入文件、项目目录、停止信号和进度回调，设置浏览器路径和商品清洗选项。"""
         self.task_files = task_files
         self.task_folder = task_folder
@@ -43,6 +43,7 @@ class ScraperRunner:
         self.use_standard_sizes = bool(use_standard_sizes)
         self.keep_description_images = bool(keep_description_images)
         self.keep_description_tables = bool(keep_description_tables)
+        self.description_to_ul = bool(description_to_ul)
         self.browser_path = browser_path or None
 
     def _emit_file_status(self, index, text, state):
@@ -120,6 +121,7 @@ class ScraperRunner:
                             products.append(Product.from_dict(
                                 row, strict=True, keep_images=self.keep_description_images,
                                 keep_tables=self.keep_description_tables,
+                                description_ul=self.description_to_ul,
                             ))
                     except ProductDataError as exc:
                         raise ValueError(f"汇总 JSON 格式错误，未覆盖：{analysis_path}") from exc
@@ -162,7 +164,8 @@ class ScraperRunner:
                     cleaned_count += duplicate_count
                     if cleaned_count:
                         save_json(list(saved.values()), analysis_path, keep_description_images=self.keep_description_images,
-                                  keep_description_tables=self.keep_description_tables)
+                                  keep_description_tables=self.keep_description_tables,
+                                  description_to_ul=self.description_to_ul)
                         committed_rows = {key: product.to_dict() for key, product in saved.items()}
                         print(f"  已规范化或合并已有汇总数据 {cleaned_count} 条（标题/分类、商品链接/重复记录、描述、价格或颜色/尺码）")
                 option_repairs = set()
@@ -208,7 +211,8 @@ class ScraperRunner:
                     try:
                         save_json(ordered, analysis_path,
                                   keep_description_images=self.keep_description_images,
-                                  keep_description_tables=self.keep_description_tables)
+                                  keep_description_tables=self.keep_description_tables,
+                                  description_to_ul=self.description_to_ul)
                     except Exception as exc:
                         raise PendingFlushError(f"批量保存汇总 JSON 失败：{exc}") from exc
                     batch_size = len(pending)
@@ -270,6 +274,7 @@ class ScraperRunner:
                                     use_standard_sizes=self.use_standard_sizes,
                                     keep_description_images=self.keep_description_images,
                                     keep_description_tables=self.keep_description_tables,
+                                    description_to_ul=self.description_to_ul,
                                     md5=group.get("md5", ""),
                                     project_dir=self.task_folder,
                                 )

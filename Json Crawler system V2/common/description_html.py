@@ -3,6 +3,8 @@ import re
 from html import escape
 from html.parser import HTMLParser
 
+from common.description_ul import html_to_ul
+
 
 EMOJI_PATTERN = re.compile(
     # 键帽表情整体删除，避免 1️⃣ / #️⃣ / *️⃣ 清理后留下普通数字或符号。
@@ -889,11 +891,12 @@ def strip_redundant_br(html):
     return ''.join(kept)
 
 
-def clean_body_html(body_html, *, keep_images=False, keep_tables=False):
+def clean_body_html(body_html, *, keep_images=False, keep_tables=False, to_ul=False):
     """清理商品描述并返回结构合法的 HTML。
 
     流程：① HTML 结构清洗（去标签、去属性、删表情、规范空白）
-    → ② 表格引用清理 → ③ HTML 结构严格修复 → ④ 删除多余的 <br>。
+    → ② 表格引用清理 → ③ HTML 结构严格修复 → ④ 删除多余的 <br>
+    → ⑤ 可选：把全部可见文本提取成单个无序列表（默认关闭）。
     图片、表格默认删除，开启后只保留指定属性。
     """
     if not body_html:
@@ -913,4 +916,9 @@ def clean_body_html(body_html, *, keep_images=False, keep_tables=False):
             parser.feed(without_refs)
             parser.close()
             html = parser.get_html()
-    return strip_redundant_br(repair_html_structure(html))
+    cleaned = strip_redundant_br(repair_html_structure(html))
+    if to_ul:
+        converted = html_to_ul(cleaned)
+        if converted:
+            return converted
+    return cleaned

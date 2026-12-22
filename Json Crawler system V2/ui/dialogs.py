@@ -197,6 +197,7 @@ class CrawlerDialogs:
             'use_standard_sizes': bool(self.use_standard_sizes.get()),
             'keep_description_images': bool(self.keep_description_images.get()),
             'keep_description_tables': bool(self.keep_description_tables.get()),
+            'description_to_ul': bool(self.description_to_ul.get()),
             'browser_path': self.browser_path.strip() or None,
             'include_other_options': bool(self.include_other_options.get()),
             'price_input': self.price_input.get().strip(),
@@ -235,6 +236,7 @@ class CrawlerDialogs:
             f'尺码{"标准" if settings.get("use_standard_sizes", False) else "网站原值"} · '
             f'描述图{"保留" if settings.get("keep_description_images", False) else "删除"} · '
             f'表格{"保留" if settings.get("keep_description_tables", False) else "删除"} · '
+            f'描述转列表{"开" if settings.get("description_to_ul", False) else "关"} · '
             f'其他维度{"开" if settings.get("include_other_options", False) else "关"} · '
             f'跳图{skip_text} · 价差{settings.get("price_spread_percent", "30")}% · '
             f'窗口[{settings.get("window_lower", "0.75")}~{settings.get("window_upper", "1.25")}] · '
@@ -248,6 +250,7 @@ class CrawlerDialogs:
             'use_standard_sizes': settings.get('use_standard_sizes', False),
             'keep_description_images': settings.get('keep_description_images', False),
             'keep_description_tables': settings.get('keep_description_tables', False),
+            'description_to_ul': settings.get('description_to_ul', False),
             'include_other_options': settings.get('include_other_options', False),
             'gallery_image_limit': settings.get('gallery_image_limit', 4),
             'browser_path': settings.get('browser_path') or '',

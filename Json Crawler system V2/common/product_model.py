@@ -18,12 +18,14 @@ REQUIRED_FIELDS = (
 )
 CORE_REQUIRED_FIELDS = tuple(name for name in REQUIRED_FIELDS
                              if name not in ("price", "compare_at_price"))
-OPTIONAL_FIELDS = ("currency", "size_mode", "description_image_mode", "description_table_mode", "md5")
+OPTIONAL_FIELDS = ("currency", "size_mode", "description_image_mode", "description_table_mode",
+                   "description_ul_mode", "md5")
 ALLOWED_FIELDS = REQUIRED_FIELDS + OPTIONAL_FIELDS
 
 SIZE_MODES = ("standard", "original")
 DESCRIPTION_IMAGE_MODES = ("keep", "remove")
 DESCRIPTION_TABLE_MODES = ("keep", "remove")
+DESCRIPTION_UL_MODES = ("on", "off")
 
 
 
@@ -104,6 +106,7 @@ class Product:
     size_mode: str = ""
     description_image_mode: str = "remove"
     description_table_mode: str = "remove"
+    description_ul_mode: str = "off"
     md5: str = ""
 
     def __post_init__(self):
@@ -127,6 +130,7 @@ class Product:
         self.size_mode = _as_text(self.size_mode).strip()
         self.description_image_mode = _as_text(self.description_image_mode).strip() or "remove"
         self.description_table_mode = _as_text(self.description_table_mode).strip() or "remove"
+        self.description_ul_mode = _as_text(self.description_ul_mode).strip() or "off"
         self.md5 = _as_text(self.md5).strip()
 
         cleaned = clean_product_option_values(self.to_dict())
@@ -137,6 +141,7 @@ class Product:
             cleaned.get("body_html"),
             keep_images=self.description_image_mode == "keep",
             keep_tables=self.description_table_mode == "keep",
+            to_ul=self.description_ul_mode == "on",
         )
         self.price, self.compare_at_price = fill_missing_prices(
             cleaned.get("price"), cleaned.get("compare_at_price"))
@@ -150,6 +155,8 @@ class Product:
             raise ProductDataError(f"未知描述图片模式：{self.description_image_mode}")
         if self.description_table_mode not in DESCRIPTION_TABLE_MODES:
             raise ProductDataError(f"未知描述表格模式：{self.description_table_mode}")
+        if self.description_ul_mode not in DESCRIPTION_UL_MODES:
+            raise ProductDataError(f"未知描述列表模式：{self.description_ul_mode}")
         if not self.option_counts:
             self.option_counts = self.derived_option_counts()
 
@@ -190,14 +197,17 @@ class Product:
         row["description_image_mode"] = self.description_image_mode
         if self.description_table_mode != "remove":
             row["description_table_mode"] = self.description_table_mode
+        if self.description_ul_mode != "off":
+            row["description_ul_mode"] = self.description_ul_mode
         if self.md5:
             row["md5"] = self.md5
         return row
 
     @classmethod
     def from_dict(cls, data, strict: bool = False, *, keep_images: Optional[bool] = None,
-                  keep_tables: Optional[bool] = None) -> "Product":
-        """从汇总记录创建商品，可在构造前进一步限制描述中的图片和表格。
+                  keep_tables: Optional[bool] = None,
+                  description_ul: Optional[bool] = None) -> "Product":
+        """从汇总记录创建商品，可在构造前进一步限制图片、表格并开启文本转列表。
 
         严格模式校验核心字段、未知键、链接、币种和模式。价格允许缺失，由构造过程补齐。
         """
@@ -222,12 +232,18 @@ class Product:
             if data.get("description_table_mode", "remove") not in DESCRIPTION_TABLE_MODES:
                 raise ProductDataError(
                     f"未知描述表格模式：{data.get('description_table_mode')}")
+            if data.get("description_ul_mode", "off") not in DESCRIPTION_UL_MODES:
+                raise ProductDataError(
+                    f"未知描述列表模式：{data.get('description_ul_mode')}")
         image_mode = _as_text(data.get("description_image_mode", "remove")).strip() or "remove"
         table_mode = _as_text(data.get("description_table_mode", "remove")).strip() or "remove"
+        ul_mode = _as_text(data.get("description_ul_mode", "off")).strip() or "off"
         if keep_images is not None and not keep_images and image_mode == "keep":
             image_mode = "remove"
         if keep_tables is not None and not keep_tables and table_mode == "keep":
             table_mode = "remove"
+        if description_ul and ul_mode != "on":
+            ul_mode = "on"
         return cls(
             url=data.get("url", ""),
             title=data.get("title", ""),
@@ -242,12 +258,17 @@ class Product:
             size_mode=data.get("size_mode", ""),
             description_image_mode=image_mode,
             description_table_mode=table_mode,
+            description_ul_mode=ul_mode,
             md5=data.get("md5", ""),
         )
 
     def apply_policy(self, keep_images: Optional[bool] = None,
-                     keep_tables: Optional[bool] = None) -> "Product":
-        """按更严格的图片或表格策略生成新商品。无需移除内容时返回原对象，已删除的内容无法恢复。"""
+                     keep_tables: Optional[bool] = None,
+                     description_ul: Optional[bool] = None) -> "Product":
+        """按更严格的图片或表格策略生成新商品，并按需把描述文本转成无序列表。
+
+        无需变更内容时返回原对象；已删除的内容无法恢复，已转成的列表也不还原。
+        """
         data = None
         if keep_images is not None:
             keep = bool(keep_images)
@@ -261,6 +282,11 @@ class Product:
                 if data is None:
                     data = self.to_dict()
                 data["description_table_mode"] = "remove"
+        if description_ul is not None:
+            if bool(description_ul) and self.description_ul_mode != "on":
+                if data is None:
+                    data = self.to_dict()
+                data["description_ul_mode"] = "on"
         if data is None:
             return self
         return Product.from_dict(data)

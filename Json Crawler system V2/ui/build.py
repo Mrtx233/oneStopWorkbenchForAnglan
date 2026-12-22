@@ -46,6 +46,9 @@ class CrawlerBuild:
         self.keep_description_tables = tk.BooleanVar(
             value=saved_settings.get('keep_description_tables', False) is True,
         )
+        self.description_to_ul = tk.BooleanVar(
+            value=saved_settings.get('description_to_ul', False) is True,
+        )
         self.price_input = tk.StringVar()
         self.price_spread_percent = tk.StringVar(value='30')
         self.window_lower = tk.StringVar(value='0.75')
@@ -78,6 +81,7 @@ class CrawlerBuild:
         self._build()
         for var in (self.project, self.pages, self.xpath, self.skip_images, self.use_standard_sizes,
                     self.keep_description_images, self.keep_description_tables,
+                    self.description_to_ul,
                     self.price_input, self.price_spread_percent,
                     self.window_lower, self.window_upper,
                     self.make_raw_prices, self.match_prices,

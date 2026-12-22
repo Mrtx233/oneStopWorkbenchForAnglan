@@ -27,13 +27,13 @@
 
 ```powershell
 python -m pip install -r requirements.txt
-python "Json Crawler system V2/main.py"
+python "Json Crawler system V2/main v2.py"
 ```
 
 也可以进入本目录后运行：
 
 ```powershell
-python main.py
+python "main v2.py"
 ```
 
 ### 浏览器和网络
@@ -69,12 +69,12 @@ python main.py
 | 页面 | 任务 | 主要参数与首次默认值 |
 |---|---|---|
 | 链接采集 | 01 | 分类网址每行一个；最大页数留空为不限；XPath 留空为普通链接提取 |
-| 商品采集 | 02 | 不跳图；标准尺码关闭；描述图片和表格均不保留 |
+| 商品采集 | 02 | 不跳图；标准尺码关闭；描述图片和表格均不保留；描述转无序列表关闭 |
 | 数据分析 | 03 / 03.1 | 选择 Color、Size；不加入其他维度；无颜色商品补 4 张相册图；切分默认为均分 2 份 |
 | 价格与导出 | 04 | 同款价差上限 30%；窗口系数 0.75～1.25；原价表关闭；价格匹配开启 |
 | 图片下载 | 04.1 | 并发默认 8；需选择 WooCommerce CSV 和填写目标 HTTPS WordPress 地址 |
 
-标准尺码、描述图片、描述表格、其他维度、相册补图数和浏览器路径等本机选项会被记忆；价差和流程开关不自动记忆。运行中修改设置只影响下一轮。
+标准尺码、描述图片、描述表格、描述转无序列表、其他维度、相册补图数和浏览器路径等本机选项会被记忆；价差和流程开关不自动记忆。运行中修改设置只影响下一轮。
 
 ## 项目目录和处理流程
 
@@ -137,7 +137,7 @@ url, title, fennei, body_html, price, compare_at_price,
 images, option_counts, options
 ```
 
-可选字段为 `currency`、`size_mode`、`description_image_mode`、`description_table_mode` 和 `md5`。这里的 `title` 是商品标题，`fennei` 是分类标题。原始 Shopify `variants`、库存和完整原始对象不会作为独立字段保存在汇总行中。
+可选字段为 `currency`、`size_mode`、`description_image_mode`、`description_table_mode`、`description_ul_mode` 和 `md5`。这里的 `title` 是商品标题，`fennei` 是分类标题。原始 Shopify `variants`、库存和完整原始对象不会作为独立字段保存在汇总行中。
 
 ### 标题、分类和选项
 
@@ -185,7 +185,7 @@ images, option_counts, options
 
 ### 描述 `body_html` 清洗
 
-描述清洗按固定顺序执行四步：① **HTML 结构清洗**（去标签、去属性、删表情、规范空白）→ ② **表格引用清理** → ③ **HTML 结构严格审查与自动修复** → ④ **删除多余的 `<br>`**。政策文案与货号过滤已移除，物流、退款、促销等文案会保留在描述中。图片、表格是否保留只控制相应资源，不会绕过以下清洗：
+描述清洗按固定顺序执行四步：① **HTML 结构清洗**（去标签、去属性、删表情、规范空白）→ ② **表格引用清理** → ③ **HTML 结构严格审查与自动修复** → ④ **删除多余的 `<br>`**；商品采集页还可勾选第 ⑤ 步 **把全部文本提取成无序列表**（默认关闭，见下文）。政策文案与货号过滤已移除，物流、退款、促销等文案会保留在描述中。图片、表格是否保留只控制相应资源，不会绕过以下清洗：
 
 - 删除 `<a>` 链接及其内部内容、视频/iframe/object、脚本/样式/隐藏容器、HTML 注释和无正文意义的资源标签。
 - 含 SKU 标识的元素整块删除；以 `Made in` 开头的产地句单独去除，句中普通商品描述如 `This dress is made in Italy` 不因这段词组而自动删句。
@@ -198,6 +198,8 @@ images, option_counts, options
 第 ③ 步的结构修复用显式标签栈保证输出 HTML **标签严格成对、嵌套合法**：补全缺失的结束标签、丢弃多余的结束标签、把交叉嵌套纠正为正确嵌套；`br`、`img` 等空元素不会被补上结束标签，`<p>`、`<li>`、`<td>` 等可省略结束标签在同名新标签开始时自动闭合。文本与 HTML 实体原样保留，不因修复而改写正文。`common/description_html.py` 的 `repair_html_structure()` 执行修复，`audit_html_structure()` 可只读审查结构是否合法。
 
 描述图或表曾被删除后，改为保留需要补采；从保留改为删除可直接重洗已有描述。
+
+商品采集页的 **“描述文本转为无序列表”** 开关默认关闭，此时 `body_html` 保持上述四步清洗结果。开启后，在第 ④ 步之后把全部可见文本按块级元素（`p` / `li` / `h1`～`h6` / `td` / `th` 等）逐条提取，每条文本做成一个 `<li>`，整段包成单个 `<ul><li>…</li></ul>`；`<br>` 也是分隔符，行内标签（`span` / `strong` / `font` 等）的文字并入所在条目，脚本与样式内容跳过，实体还原后重新转义，连续空白压成单空格。转换后记录可选字段 `description_ul_mode: "on"`，因此重跑阶段二时是幂等的——已转换的记录不会重复变化，旧记录开启开关后会在续采规范化时补转。该转换会丢弃原始 HTML 结构，关闭开关不会还原已转换的描述；逻辑在 `common/description_ul.py`。
 
 > 项目目录中的《第一阶段与第二阶段数据清洗明细.xlsx》另列了逐条规则、触发条件、源码行号和离线样例。该 Excel 是参考文档，不是采集流程自动生成的产物。
 
@@ -385,13 +387,13 @@ WP CSV 直接由原价表、匹配表或合并表转换，不生成 Shopify 中�
 
 ### 自动化测试
 
-在 V2 目录运行 `python -B -m unittest discover -s tests -v`，可用临时数据验证阶段 04 的输入筛选、切分表选择、重复导出和源文件保护。汇率缓存、浏览器采集、源站商品内容和 WooCommerce 导入仍需另行验证。
+当前仓库未包含 `tests` 目录和自动化测试脚本，暂无可直接运行的测试命令。各阶段的正确性需按上面的流程说明手动核对：检查失败清单、采集数据、换汇状态、定价状态和平台实际导入效果。若后续补充了测试，再在此处写明运行命令。
 
 ## 代码结构
 
 ```text
 Json Crawler system V2/
-├── main.py / worker.py       # GUI 启动和阶段子进程
+├── main v2.py / worker.py    # GUI 启动和阶段子进程
 ├── app/                      # 任务控制、状态、默认项目路径和设置
 ├── ui/                       # 五页 Tkinter 工作台
 ├── common/                   # 商品模型、清洗规则、URL、价格和原子写入
@@ -404,7 +406,7 @@ Json Crawler system V2/
 │   └── images/               # 阶段 04.1：WP 图片下载
 ```
 
-运行链路为 `main.py → ui → app/controller.py → worker.py → stages/<阶段>/entry.py`。阶段入口统一采用 `run(settings, stop, emit)`；worker 分离每个阶段的进程，向 GUI 回传状态、日志、预览和产物。
+运行链路为 `main v2.py → ui → app/controller.py → worker.py → stages/<阶段>/entry.py`。阶段入口统一采用 `run(settings, stop, emit)`；worker 分离每个阶段的进程，向 GUI 回传状态、日志、预览和产物。
 
 ### 关键模块
 
@@ -413,7 +415,7 @@ Json Crawler system V2/
 - `app/url_utils.py`：统一 URL 横杠及路径、查询、锚点编码。
 - `common/product_model.py`：Product / OptionDimension 数据模型、字段校验和汇总记录清洗。
 - `common/option_values.py`、`product_text.py`：选项、尺码、商品标题与分类清洗。
-- `common/description_html.py`、`description_policy.py`：HTML 结构清洗、表格引用清理，以及 `body_html` 结构修复（`repair_html_structure` / `audit_html_structure`）；`description_policy.py` 保留但不再参与描述清洗流程。
+- `common/description_html.py`、`description_ul.py`、`description_policy.py`：HTML 结构清洗、表格引用清理、`body_html` 结构修复（`repair_html_structure` / `audit_html_structure`）及可选的文本转无序列表；`description_policy.py` 保留但不再参与描述清洗流程。
 - `common/price_fallback.py`：缺失售价与划线价互补。
 - `common/atomic_io.py`：同目录临时文件及原子替换工具。
 - `stages/collect/collector.py`、`file_utils.py`：分类解析、分页、链接提取、去重、历史合并。
