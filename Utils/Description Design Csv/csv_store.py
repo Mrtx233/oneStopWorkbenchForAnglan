@@ -18,6 +18,8 @@ from pathlib import Path
 DESC_COLUMN_CANDIDATES = ("Description", "description", "body_html", "商品描述", "描述")
 NAME_COLUMN_CANDIDATES = ("Name", "name", "title", "商品名称", "标题")
 ID_COLUMN_CANDIDATES = ("ID", "id", "SKU", "sku", "Handle", "handle", "md5", "商品编号")
+# WooCommerce 中只有 variable / simple 类型才有 Description；variation 描述继承自父商品。
+TYPE_COLUMN_CANDIDATES = ("Type", "type", "商品类型")
 
 
 class CsvTable:

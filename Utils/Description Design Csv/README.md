@@ -30,6 +30,7 @@ Windows 下也可直接双击 `description_gui.py`（需已关联 Python）。
 
 - 顶层必须是带表头的 CSV；默认按 `Description`（也识别 `description` / `body_html` / `商品描述`）定位描述列，可通过顶部「描述列」下拉框手动切换。
 - 名称列自动识别 `Name` / `title` / `商品名称`；ID 列自动识别 `ID` / `SKU` / `Handle` / `md5`，找不到时显示行号 `#N`。
+- **绝对规则**：WooCommerce 中只有 `Type` 为 `variable` 或 `simple` 的行才有 `Description`；`variation` 等其它类型描述继承自父商品，**不允许新增或编辑描述**。工具自动识别 `Type` 列并强制按该规则执行：批量新增、一键添加属性、检查相同描述/批量删除、导出规整、手动编辑均只作用于 `variable` / `simple` 行；非目标行源码区只读；若 CSV 缺少 `Type` 列，批量操作会被禁用以防误写。
 - 读取支持 UTF-8（含/不含 BOM）与 GB18030；写出保持原文件的 BOM 与换行风格（CRLF / LF）。
 - 导出另存为 `<原文件名>_edited_YYYYMMDD_HHMMSS.csv`，**原文件不被修改**；表头、行序、列数以及描述列以外的所有单元格逐格原样保留。
 - 写回描述列的 `body_html` 统一为紧凑单行 HTML；`normalize_html` 对规范单行 HTML 幂等。
@@ -38,7 +39,7 @@ Windows 下也可直接双击 `description_gui.py`（需已关联 Python）。
 
 ### 1. 检查相同描述 + 批量删除
 
-在源码区选中文字，选择匹配方式后点「检查相同描述」，弹出可勾选的命中清单（全选 / 全不选），再点「批量删除选中」。
+在源码区选中文字，选择匹配方式后点「检查相同描述」，只扫描 `variable` / `simple` 行，弹出可勾选的命中清单（全选 / 全不选），再点「批量删除选中」。
 
 - **整句**（默认）：按选区覆盖的完整段落匹配，要求描述里存在纯文本完全相同的段；选中多个 `<p>` 时要求同时含全部这些段。
 - **关键词**：用实际选中的文字作关键词，凡纯文本包含该关键词的段落命中（忽略大小写），删除时删掉含该关键词的整段。
@@ -48,11 +49,11 @@ Windows 下也可直接双击 `description_gui.py`（需已关联 Python）。
 
 ### 2. 批量新增
 
-弹窗输入 HTML 或纯文本：纯文本自动包成 `<p>...</p>` 并压缩空白；HTML 先规整为紧凑单行。追加到全部商品描述末尾，已含该内容（按纯文本比对）则跳过，避免重复。
+弹窗输入 HTML 或纯文本：纯文本自动包成 `<p>...</p>` 并压缩空白；HTML 先规整为紧凑单行。**仅追加到 `Type` 为 `variable` / `simple` 的商品描述末尾**（`variation` 等其它类型一律跳过，不会新增 Description），已含该内容（按纯文本比对）则跳过，避免重复。
 
 ### 3. 一键添加属性
 
-从 CSV 的 `Name` 列与 `Attribute N name` / `Attribute N value(s)` 列生成属性列表，**插到描述最前面**：
+从 CSV 的 `Name` 列与 `Attribute N name` / `Attribute N value(s)` 列生成属性列表，**只插到 `variable` / `simple` 行描述最前面**：
 
 ```html
 <ul><li>Name: 商品名</li><li>Color: Blue, Apricot, Pink, ...</li><li>Size: S, M, L, XL</li></ul>
@@ -65,7 +66,7 @@ Windows 下也可直接双击 `description_gui.py`（需已关联 Python）。
 ### 4. 保存与导出
 
 - **保存修改**（`Ctrl+S`）：把当前源码区内容规整为紧凑单行写回内存行的描述列，标记「已修改」，不直接写盘。
-- **导出 CSV**：另存为新文件；导出前对所有非空描述统一 `normalize_html`，由 Python 直接写文件（保留 BOM、换行风格与全部其它列）。
+- **导出 CSV**：另存为新文件；导出前只对 `variable` / `simple` 行的非空描述统一 `normalize_html`，由 Python 直接写文件（保留 BOM、换行风格与全部其它列）。
 - 切换行、打开新文件或退出时如有未保存修改会提示。
 
 ### 5. 浏览器预览

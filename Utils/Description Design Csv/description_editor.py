@@ -24,7 +24,7 @@ if str(HERE) not in sys.path:
 
 from csv_store import (
     CsvTable, DESC_COLUMN_CANDIDATES, ID_COLUMN_CANDIDATES,
-    NAME_COLUMN_CANDIDATES, read_csv, safe_filename, write_csv,
+    NAME_COLUMN_CANDIDATES, TYPE_COLUMN_CANDIDATES, read_csv, safe_filename, write_csv,
 )
 from theme import (
     BG, SURFACE, INPUT, TEXT, MUTED, FOCUS, SELECTION, SELECTION_FG,
@@ -33,7 +33,7 @@ from theme import (
 from html_renderer import HtmlRenderer, build_browser_html
 from html_format import format_html, normalize_html
 from batch_delete import (
-    plain_text, segments_in_range, contains_key, remove_segments,
+    is_target_type, plain_text, segments_in_range, contains_key, remove_segments,
     contains_keyword, remove_segments_containing,
 )
 from batch_insert import normalize_block, append_content
@@ -59,6 +59,7 @@ class CsvDescriptionEditor(tk.Tk):
         self.desc_idx = -1          # 描述列索引
         self.name_idx = -1          # 名称列索引
         self.id_idx = -1            # ID 列索引
+        self.type_idx = -1          # 商品类型列索引（Type）
         self.current = -1           # 当前行索引（数据行，从 0 开始）
         self.dirty = False
         self.changed = set()
@@ -238,6 +239,25 @@ class CsvDescriptionEditor(tk.Tk):
             return val.strip()[:16]
         return f"#{i + 1}"
 
+    def _row_type(self, row):
+        return self.table.cell(row, self.type_idx).strip() if self.table and self.type_idx >= 0 else ""
+
+    def _is_target_row(self, row):
+        """绝对规则：只有 variable / simple 类型才有 Description。"""
+        return self.type_idx >= 0 and is_target_type(self._row_type(row))
+
+    def _target_indices(self):
+        return [i for i, row in enumerate(self.table.rows) if self._is_target_row(row)]
+
+    def _require_type_column(self, action):
+        if self.type_idx < 0:
+            messagebox.showinfo(
+                action,
+                "CSV 中未找到 Type 列，无法确定 variable / simple 行；\n"
+                "为避免给 variation 行误加 Description，此操作已取消。")
+            return False
+        return True
+
     # ------------------------------------------------------------------
     # 过滤 / 列表
     # ------------------------------------------------------------------
@@ -258,8 +278,11 @@ class CsvDescriptionEditor(tk.Tk):
         out = []
         q = self.query.strip().lower()
         for i, row in enumerate(self.table.rows):
-            if self.filter_mode == "desc" and not self._desc(row).strip():
-                continue
+            if self.filter_mode == "desc":
+                if self.type_idx >= 0 and not self._is_target_row(row):
+                    continue
+                if not self._desc(row).strip():
+                    continue
             if self.filter_mode == "changed" and i not in self.changed:
                 continue
             if q:
@@ -310,6 +333,25 @@ class CsvDescriptionEditor(tk.Tk):
         self.render_preview(val)
         self._update_state()
 
+    def _show_non_target_row(self, row, i):
+        """非 variable / simple 行没有 Description，源码区只读并给出说明。"""
+        self._loading = True
+        self.src.configure(state="normal")
+        self.src.delete("1.0", "end")
+        self.src.insert(
+            "1.0",
+            f"该行 Type 为「{self._row_type(row) or '未知'}」，不是 variable / simple，\n"
+            "按规则不含 Description，禁止新增或编辑描述。",
+        )
+        self.src.configure(state="disabled")
+        self.src.edit_modified(False)
+        self._loading = False
+        self.dirty = False
+        self.lbl_srcmeta.configure(text="不可编辑")
+        self.lbl_current.configure(text=f"当前: {self._title(row) or self._ident(row, i)}")
+        self.render_preview("")
+        self._update_state()
+
     def load_row(self, i):
         if i == self.current:
             return
@@ -320,6 +362,9 @@ class CsvDescriptionEditor(tk.Tk):
             self.save_current()
         self.current = i
         row = self.table.rows[i]
+        if self.type_idx >= 0 and not self._is_target_row(row):
+            self._show_non_target_row(row, i)
+            return
         self._show_editor_content(self._desc(row), self._title(row) or self._ident(row, i))
 
     def _on_source_modified(self, _event=None):
@@ -327,6 +372,8 @@ class CsvDescriptionEditor(tk.Tk):
             return
         self.src.edit_modified(False)
         if self.current < 0:
+            return
+        if self.type_idx >= 0 and not self._is_target_row(self.table.rows[self.current]):
             return
         self.dirty = True
         text = self.src.get("1.0", "end-1c")
@@ -338,6 +385,10 @@ class CsvDescriptionEditor(tk.Tk):
 
     def save_current(self):
         if self.current < 0 or not self.dirty:
+            return
+        if self.type_idx >= 0 and not self._is_target_row(self.table.rows[self.current]):
+            self.dirty = False
+            self._update_state()
             return
         compact = normalize_html(self.src.get("1.0", "end-1c"))
         self._set_desc(self.table.rows[self.current], compact)
@@ -431,6 +482,9 @@ class CsvDescriptionEditor(tk.Tk):
     def check_duplicates(self):
         if self.dirty:
             self.save_current()
+        if not self._require_type_column("检查相同描述"):
+            return
+        targets = self._target_indices()
         if self.match_mode.get() == "关键词":
             keyword, err = self._selected_plain_text()
             if keyword is None:
@@ -439,8 +493,8 @@ class CsvDescriptionEditor(tk.Tk):
             self.match_mode_value = "keyword"
             self.match_keyword = keyword
             self.match_keys = []
-            hits = [i for i, row in enumerate(self.table.rows)
-                    if contains_keyword(self._desc(row), keyword)]
+            hits = [i for i in targets
+                    if contains_keyword(self._desc(self.table.rows[i]), keyword)]
             self.match_hits = hits
             if not hits:
                 messagebox.showinfo("检查相同描述", f"没有找到含关键词“{keyword[:80]}”的商品。")
@@ -454,8 +508,8 @@ class CsvDescriptionEditor(tk.Tk):
         self.match_mode_value = "sentence"
         self.match_keyword = ""
         self.match_keys = keys
-        hits = [i for i, row in enumerate(self.table.rows)
-                if all(contains_key(self._desc(row), k) for k in keys)]
+        hits = [i for i in targets
+                if all(contains_key(self._desc(self.table.rows[i]), k) for k in keys)]
         self.match_hits = hits
         if not hits:
             messagebox.showinfo(
@@ -532,7 +586,8 @@ class CsvDescriptionEditor(tk.Tk):
         keys = list(self.match_keys)
         keyword_mode = self.match_mode_value == "keyword"
         keyword = self.match_keyword
-        targets = [i for i, var in self.match_vars.items() if var.get()]
+        targets = [i for i, var in self.match_vars.items()
+                   if var.get() and self._is_target_row(self.table.rows[i])]
         if not targets:
             messagebox.showinfo("批量删除", "没有勾选任何商品。", parent=dlg)
             return
@@ -572,6 +627,8 @@ class CsvDescriptionEditor(tk.Tk):
         if not self.table or not self.table.rows:
             messagebox.showinfo("批量新增", "请先打开一个商品 CSV。")
             return
+        if not self._require_type_column("批量新增"):
+            return
         dlg = tk.Toplevel(self)
         dlg.title("批量新增描述")
         dlg.geometry("640x420")
@@ -585,7 +642,7 @@ class CsvDescriptionEditor(tk.Tk):
                       selectforeground=SELECTION_FG, font=(self.FONT_MONO, 11),
                       relief="flat", padx=10, pady=8)
         box.pack(fill="both", expand=True, padx=14)
-        ttk.Label(dlg, text="将追加到全部商品描述末尾（已含该内容的自动跳过）",
+        ttk.Label(dlg, text="仅追加到 Type 为 variable / simple 的商品描述末尾（已含该内容的自动跳过；variation 等不添加）",
                   style="Muted.TLabel", wraplength=600).pack(anchor="w", padx=14, pady=(6, 4))
         btns = ttk.Frame(dlg, padding=(14, 12))
         btns.pack(fill="x")
@@ -600,7 +657,9 @@ class CsvDescriptionEditor(tk.Tk):
             return
         added = skipped = 0
         touched = set()
-        for i, row in enumerate(self.table.rows):
+        target_indices = self._target_indices()
+        for i in target_indices:
+            row = self.table.rows[i]
             new, ok = append_content(self._desc(row), block)
             if ok:
                 self._set_desc(row, new)
@@ -609,13 +668,16 @@ class CsvDescriptionEditor(tk.Tk):
                 added += 1
             else:
                 skipped += 1
+        skipped_by_type = len(self.table.rows) - len(target_indices)
         dlg.destroy()
         if self.current in touched:
             self._show_editor_content(self._desc(self.table.rows[self.current]))
         self.render_list()
         self._update_state()
         if added:
-            self.status_config(text=f"已为 {added} 个商品新增内容（跳过已含 {skipped} 个，导出后写入文件）")
+            self.status_config(
+                text=f"已为 {added} 个 variable/simple 商品新增内容"
+                     f"（已含跳过 {skipped} 个，按类型跳过 {skipped_by_type} 个，导出后写入文件）")
         else:
             messagebox.showinfo("批量新增", f"没有商品需要新增：{skipped} 个均已含该内容。")
 
@@ -628,6 +690,8 @@ class CsvDescriptionEditor(tk.Tk):
         if not self.table or not self.table.rows:
             messagebox.showinfo("一键添加属性", "请先打开一个商品 CSV。")
             return
+        if not self._require_type_column("一键添加属性"):
+            return
         attr_cols = attribute_columns(self.table.header)
         if not attr_cols:
             messagebox.showinfo("一键添加属性",
@@ -636,7 +700,8 @@ class CsvDescriptionEditor(tk.Tk):
             return
         added = 0
         touched = set()
-        for i, row in enumerate(self.table.rows):
+        for i in self._target_indices():
+            row = self.table.rows[i]
             pairs = [(self.table.cell(row, ni), self.table.cell(row, vi)) for ni, vi in attr_cols]
             name = self._title(row) if self.name_idx >= 0 else ""
             block = build_attribute_block(name, pairs)
@@ -651,7 +716,7 @@ class CsvDescriptionEditor(tk.Tk):
         self.render_list()
         self._update_state()
         if added:
-            self.status_config(text=f"已为 {added} 个商品在描述开头加入属性列表（导出后写入文件）")
+            self.status_config(text=f"已为 {added} 个 variable/simple 商品在描述开头加入属性列表（导出后写入文件）")
         else:
             messagebox.showinfo("一键添加属性", "没有可添加属性的商品。")
 
@@ -682,7 +747,10 @@ class CsvDescriptionEditor(tk.Tk):
         if not self.table:
             return
         with_desc = sum(1 for row in self.table.rows if self._desc(row).strip())
-        self.lbl_stat.configure(text=f"共 {len(self.table.rows)} 行 · {self.table.width} 列 · 有描述 {with_desc} 行")
+        target = len(self._target_indices()) if self.type_idx >= 0 else "—"
+        self.lbl_stat.configure(
+            text=f"共 {len(self.table.rows)} 行 · {self.table.width} 列 · "
+                 f"有描述 {with_desc} 行 · variable/simple {target} 行")
 
     def open_file(self):
         if self.dirty and not messagebox.askyesno("未保存", "当前有未保存的修改，打开新文件会丢失，确定继续吗？"):
@@ -702,10 +770,16 @@ class CsvDescriptionEditor(tk.Tk):
         self.desc_idx = table.find_column(DESC_COLUMN_CANDIDATES)
         self.name_idx = table.find_column(NAME_COLUMN_CANDIDATES)
         self.id_idx = table.find_column(ID_COLUMN_CANDIDATES)
+        self.type_idx = table.find_column(TYPE_COLUMN_CANDIDATES)
         if self.desc_idx < 0:
             messagebox.showerror(
                 "缺少描述列",
                 "未自动找到 Description 列，请在顶部「描述列」下拉框手动选择。")
+        if self.type_idx < 0:
+            messagebox.showwarning(
+                "缺少 Type 列",
+                "未找到 Type 列，无法确定 variable / simple 行；\n"
+                "批量新增、一键添加属性、检查相同描述将被禁用，以避免给 variation 行误加描述。")
         self.cmb_desc_col["values"] = table.header
         if self.desc_idx >= 0:
             self.desc_column_var.set(table.header[self.desc_idx])
@@ -743,8 +817,10 @@ class CsvDescriptionEditor(tk.Tk):
         if not path:
             return
         try:
-            # 导出前统一规整描述列为紧凑单行 HTML；其余列与行序、列数完全不动。
-            for row in self.table.rows:
+            # 导出前只规整 variable / simple 行的描述为紧凑单行 HTML；
+            # 其余列、行序、列数以及非目标行的描述完全不动。
+            for i in self._target_indices():
+                row = self.table.rows[i]
                 raw = self._desc(row)
                 if raw.strip():
                     self._set_desc(row, normalize_html(raw))
