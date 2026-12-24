@@ -1,4 +1,5 @@
 """处理 Shopify 商品请求、店铺币种识别与美元换算。"""
+import codecs
 import json
 import math
 import os
@@ -108,11 +109,52 @@ def group_targets_by_json_url(targets):
     return json_url_groups, duplicate_product_count
 
 
+def _declared_charset(response):
+    """从响应头 Content-Type 中提取 charset，缺失或非法时返回空字符串。"""
+    try:
+        headers = getattr(response, 'headers', None) or {}
+        content_type = str(headers.get('Content-Type') or headers.get('content-type') or '')
+        charset = content_type.partition('charset=')[2].split(';', 1)[0].strip().strip('"\'')
+        if charset:
+            codecs.lookup(charset)
+            return charset
+    except (AttributeError, LookupError, TypeError, ValueError):
+        pass
+    return ''
+
+
+def _parse_response_body(response):
+    """直接解析监听到的原始响应体，避免浏览器渲染导致编码损坏。
+
+    DrissionPage 的 response.body 在响应为 JSON 时可能已是 dict/list，
+    base64 响应则为 bytes。按 UTF-8（含 BOM）、响应头声明编码、GB18030
+    的顺序尝试解码并解析 JSON，任一成功即返回解析结果；全部失败返回 None。
+    """
+    body = getattr(response, 'body', None)
+    if body is None:
+        return None
+    if isinstance(body, (dict, list)):
+        return body
+    raw = body if isinstance(body, (bytes, bytearray)) else str(body).encode('utf-8')
+    candidates = ['utf-8-sig']
+    declared = _declared_charset(response)
+    if declared and declared.lower() not in ('utf-8', 'utf8', 'utf-8-sig'):
+        candidates.append(declared)
+    candidates.append('gb18030')
+    for encoding in candidates:
+        try:
+            return json.loads(bytes(raw).decode(encoding))
+        except (UnicodeError, json.JSONDecodeError, ValueError):
+            continue
+    return None
+
+
 def fetch_json(tab, json_url, stop_event=None):
     """监听浏览器访问商品地址时的响应，返回状态码和解析后的 JSON 数据。
 
     导航后最多等待响应 30 秒，停止或超时返回 (0, None)。仅在状态码为 200 时
-    解析页面正文，必要时再读取 pre 元素。解析失败时保留状态码并返回空数据。
+    优先解析监听到的原始响应体（避免浏览器按错误编码渲染 innerText 造成乱码），
+    原始响应不可用时再回退读取页面正文与 pre 元素。解析失败时保留状态码并返回空数据。
     """
     request_url = normalize_request_url(json_url)
     tab.listen.start(request_url)
@@ -138,6 +180,12 @@ def fetch_json(tab, json_url, stop_event=None):
     if status == 200:
         if stop_event is not None and stop_event.is_set():
             return 0, None
+        try:
+            data = _parse_response_body(getattr(packet, 'response', None))
+        except Exception:
+            data = None
+        if data is not None:
+            return status, data
         text = tab.run_js("return document.body.innerText")
         if not text:
             text = tab.run_js("return document.body.textContent")
