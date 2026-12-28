@@ -1,5 +1,4 @@
-# -*- coding: utf-8 -*-
-"""CSV 描述编辑器专用的深色主题色板与 Tk 控件样式（独立实现）。"""
+"""共享的 Tk 工具色板、导航和控件样式。"""
 
 import math
 import struct
@@ -43,8 +42,128 @@ def choose_font(root, candidates=UI_FONTS):
     return next((font for font in candidates if font in families), 'TkDefaultFont')
 
 
+class WorkbenchNav(tk.Canvas):
+    """由阶段编号、标题和键盘焦点组成的导航项。"""
+
+    def __init__(self, master, index, title, hint='', command=None, *, width=180, height=36, **kwargs):
+        super().__init__(master, bg=SIDE, bd=0, highlightthickness=0,
+                         width=width, height=height, cursor='hand2', takefocus=True, **kwargs)
+        self.index, self.title = index, title
+        self.command = command or (lambda: None)
+        self.ui_font = choose_font(self)
+        self.mono_font = choose_font(self, MONO_FONTS)
+        self.selected = self.hovered = self.focused = False
+        self._draw_state = {}
+        self._draw_job = None
+        self._background = self.create_rectangle(0, 0, 0, 0)
+        self._marker = self.create_rectangle(0, 0, 0, 0, fill=PRIMARY, outline='', state='hidden')
+        self._number = self.create_text(12, 0, anchor='w', font=(self.mono_font, 10))
+        self._title = self.create_text(40, 0, anchor='w', font=(self.ui_font, 11), fill=TEXT)
+        self.bind('<Configure>', self._request_draw)
+        self.bind('<Destroy>', self._cancel_draw)
+        self.bind('<Button-1>', self._activate)
+        self.bind('<Return>', self._activate)
+        self.bind('<space>', self._activate)
+        self.bind('<Enter>', lambda _e: self._set_state('hovered', True))
+        self.bind('<Leave>', lambda _e: self._set_state('hovered', False))
+        self.bind('<FocusIn>', lambda _e: self._set_state('focused', True))
+        self.bind('<FocusOut>', lambda _e: self._set_state('focused', False))
+
+    def _activate(self, _event):
+        self.focus_set()
+        self.command()
+        return 'break'
+
+    def _set_state(self, name, value):
+        value = bool(value)
+        if getattr(self, name) == value:
+            return
+        setattr(self, name, value)
+        self._request_draw()
+
+    def set_selected(self, value):
+        self._set_state('selected', value)
+
+    def _request_draw(self, _event=None):
+        if self._draw_job is None:
+            self._draw_job = self.after_idle(self._draw)
+
+    def _cancel_draw(self, _event=None):
+        if self._draw_job is not None:
+            self.after_cancel(self._draw_job)
+            self._draw_job = None
+
+    def _draw(self):
+        self._draw_job = None
+        width, height = self.winfo_width(), self.winfo_height()
+        if min(width, height) <= 2:
+            return
+        fill = RAISED if self.selected else SOFT if self.hovered else SIDE
+        edge = FOCUS if self.focused else HOVER if self.selected else fill
+        label = f'{self.index:02d}' if isinstance(self.index, int) else str(self.index)
+        state = {
+            'size': (width, height), 'background': (fill, edge),
+            'selected': self.selected, 'number': (label, PRIMARY if self.selected else MUTED),
+            'title': self.title,
+        }
+        previous = self._draw_state
+        # 一轮焦点/悬停/选中事件合并后，只更新外观实际变化的图元。
+        if state['size'] != previous.get('size'):
+            middle = height / 2
+            self.coords(self._background, 1, 1, width - 1, height - 1)
+            self.coords(self._marker, 2, middle - 10, 4, middle + 10)
+            self.coords(self._number, 12, middle)
+            self.coords(self._title, 40, middle)
+        if state['background'] != previous.get('background'):
+            self.itemconfigure(self._background, fill=fill, outline=edge)
+        if state['selected'] != previous.get('selected'):
+            self.itemconfigure(self._marker, state='normal' if self.selected else 'hidden')
+        if state['number'] != previous.get('number'):
+            self.itemconfigure(self._number, text=label, fill=state['number'][1])
+        if state['title'] != previous.get('title'):
+            self.itemconfigure(self._title, text=self.title)
+        self._draw_state = state
+
+
+def show_stacked_page(pages, name):
+    """抬升已叠放的页面；隐藏页保留布局，但不参与键盘焦点遍历。"""
+    selected = pages[name]
+    move_focus = False
+    focus = selected.focus_get()
+    for key, page in pages.items():
+        active = key == name
+        if getattr(page, '_workbench_page_active', None) is active:
+            continue
+        if active:
+            for widget, takefocus in getattr(page, '_workbench_focus_options', ()):
+                try:
+                    widget.configure(takefocus=takefocus)
+                except tk.TclError:  # 页面隐藏期间控件可能已经销毁。
+                    pass
+            page._workbench_focus_options = []
+        else:
+            focus_options = []
+            pending = [page]
+            while pending:
+                widget = pending.pop()
+                pending.extend(widget.winfo_children())
+                move_focus = move_focus or widget is focus
+                try:
+                    takefocus = widget.cget('takefocus')
+                    if str(takefocus) != '0':
+                        focus_options.append((widget, takefocus))
+                        widget.configure(takefocus=0)
+                except tk.TclError:
+                    continue
+            page._workbench_focus_options = focus_options
+        page._workbench_page_active = active
+    selected.tkraise()
+    if move_focus:
+        selected.focus_set()
+
+
 def _control_image(root, fill, outline):
-    """24px RGBA 圆角按钮素材。"""
+    """24px RGBA 素材；6px 圆角完全处于 8px 固定切片内。"""
     size, radius = 24, 6
     rgb = lambda color: tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
     fill_rgb, edge_rgb = rgb(fill), rgb(outline)
@@ -64,15 +183,10 @@ def _control_image(root, fill, outline):
                 pixels.append(round(255 * len(samples) / 16))
             else:
                 pixels.extend((0, 0, 0, 0))
-
     def chunk(kind, data):
-        return (struct.pack('!I', len(data)) + kind + data
-                + struct.pack('!I', zlib.crc32(kind + data) & 0xffffffff))
-
-    png = (b'\x89PNG\r\n\x1a\n'
-           + chunk(b'IHDR', struct.pack('!2I5B', size, size, 8, 6, 0, 0, 0))
-           + chunk(b'IDAT', zlib.compress(pixels))
-           + chunk(b'IEND', b''))
+        return struct.pack('!I', len(data)) + kind + data + struct.pack('!I', zlib.crc32(kind + data) & 0xffffffff)
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!2I5B', size, size, 8, 6, 0, 0, 0))
+           + chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b''))
     return tk.PhotoImage(master=root, data=png, format='png')
 
 
@@ -90,17 +204,18 @@ def _check_image(root, *, selected=False, disabled=False, focused=False):
 
 
 def apply_workbench_controls(root):
-    """为 Tk 窗口配置主题，保留原生状态与键盘绑定。"""
+    """为当前 Tk 窗口配置主题，保留原生状态和键盘绑定。"""
     style = ttk.Style(root)
-    if getattr(root, '_csv_editor_images', None):
+    if getattr(root, '_workbench_images', None):
         return style
     style.theme_use('clam')
     font = choose_font(root)
     root.configure(background=BG)
-    root._csv_editor_images = []
+    root._workbench_images = []
     style.configure('.', font=(font, 10), background=SURFACE, foreground=TEXT, focuscolor=FOCUS)
     style.configure('TFrame', background=SURFACE)
     style.configure('TLabel', background=SURFACE, foreground=TEXT)
+    style.configure('Title.TLabel', font=(font, 24))
     style.configure('Section.TLabel', font=(font, 11, 'bold'))
     style.configure('Muted.TLabel', foreground=MUTED)
     style.configure('TSeparator', background=LINE, bordercolor=LINE)
@@ -113,8 +228,8 @@ def apply_workbench_controls(root):
     for name, (fill, edge, hover, pressed, fg) in palettes.items():
         images = [_control_image(root, color, rim) for color, rim in (
             (fill, edge), (hover, edge), (pressed, edge), (DISABLED_BG, LINE), (fill, FOCUS))]
-        root._csv_editor_images.extend(images)
-        element = 'CsvEditor.' + name.replace('.', '_')
+        root._workbench_images.extend(images)
+        element = 'Workbench.' + name.replace('.', '_')
         style.element_create(element, 'image', images[0], ('disabled', images[3]),
                              ('pressed', images[2]), ('focus', images[4]), ('active', images[1]),
                              border=8, padding=0, sticky='nsew')
@@ -127,10 +242,10 @@ def apply_workbench_controls(root):
 
     fields = [_control_image(root, color, edge) for color, edge in (
         (INPUT, LINE), (INPUT, FOCUS), (SOFT, LINE))]
-    root._csv_editor_images.extend(fields)
-    style.element_create('CsvEditor.field', 'image', fields[0], ('disabled', fields[2]),
+    root._workbench_images.extend(fields)
+    style.element_create('Workbench.field', 'image', fields[0], ('disabled', fields[2]),
                          ('focus', fields[1]), border=8, padding=0, sticky='nsew')
-    style.layout('TEntry', [('CsvEditor.field', {'sticky': 'nsew', 'children': [
+    style.layout('TEntry', [('Workbench.field', {'sticky': 'nsew', 'children': [
         ('Entry.padding', {'sticky': 'nsew', 'children': [('Entry.textarea', {'sticky': 'nsew'})]})]})])
     for name in ('TEntry', 'TCombobox', 'TSpinbox'):
         style.configure(name, padding=(8, 4), background=INPUT, fieldbackground=INPUT,
@@ -152,8 +267,8 @@ def apply_workbench_controls(root):
         {}, {'selected': True}, {'disabled': True}, {'selected': True, 'disabled': True},
         {'focused': True}, {'selected': True, 'focused': True},
     )]
-    root._csv_editor_images.extend(checks)
-    indicator = 'CsvEditor.Checkbutton.indicator'
+    root._workbench_images.extend(checks)
+    indicator = 'Workbench.Checkbutton.indicator'
     style.element_create(indicator, 'image', checks[0],
                          ('disabled', 'selected', checks[3]), ('disabled', checks[2]),
                          ('focus', 'selected', checks[5]), ('focus', checks[4]),
@@ -172,4 +287,6 @@ def apply_workbench_controls(root):
         style.layout(direction + '.TScrollbar', [
             (direction + '.Scrollbar.trough', {'sticky': sticky, 'children': [
                 (direction + '.Scrollbar.thumb', {'expand': '1', 'sticky': 'nsew'})]})])
+    style.configure('TProgressbar', background=PRIMARY, troughcolor=INPUT, bordercolor=INPUT,
+                    lightcolor=PRIMARY, darkcolor=PRIMARY, borderwidth=0, thickness=4)
     return style

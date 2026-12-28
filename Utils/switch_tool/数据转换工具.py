@@ -7,7 +7,7 @@
   - constants.py        常量
   - utils.py            通用工具
 
-保持本文件名不变，双击 / `python switch_gui.py` 均可启动。
+双击 / `python 数据转换工具.py` 均可启动。
 """
 
 import sys

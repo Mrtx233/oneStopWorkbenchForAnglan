@@ -3,10 +3,10 @@
 下载 json 中所有商品的图片（通用脚本，适用于任意网站抓取的同类 json）。
 
 用法一（命令行参数）:
-    python download_images.py [json路径] [输出目录]
+    python 颜色图片下载.py [json路径] [输出目录]
 
 用法二（交互式输入）:
-    python download_images.py
+    python 颜色图片下载.py
     运行后提示输入 json 路径；输出目录可直接回车使用默认值。
 
 默认:
@@ -222,7 +222,7 @@ def _process(json_path, out_dir, fill_single=True):
     # 单色商品：把第一张图片 URL 填入 Color 选项的空值，并写回 json
     filled = fill_single_color_urls(data) if fill_single else 0
     if filled:
-        print("提示：单色补链接将修改原 JSON；已有 color_matcher.py 进度会因 source_sha256 变化而失效。可使用 --no-fill-single 保持原文件不变。")
+        print("提示：单色补链接将修改原 JSON；已有 颜色识别复核.py 进度会因 source_sha256 变化而失效。可使用 --no-fill-single 保持原文件不变。")
         atomic_json(json_path, data)
         print(f"已为 {filled} 个单色颜色选项填入第一张图片 URL，并写回 {json_path}")
 

@@ -653,6 +653,11 @@ class LinkBrowserApp:
             anchor="center",
         )
 
+        # 用 grid 固定滚动条列：pack 下 Treeview 的请求宽度会占满整格，
+        # 后打包的滚动条取不到空间而被挤出布局。
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
+
         scrollbar = ttk.Scrollbar(
             tree_frame,
             orient="vertical",
@@ -663,15 +668,16 @@ class LinkBrowserApp:
             yscrollcommand=scrollbar.set
         )
 
-        self.listbox.pack(
-            side=tk.LEFT,
-            fill=tk.BOTH,
-            expand=True,
+        self.listbox.grid(
+            row=0,
+            column=0,
+            sticky="nsew",
         )
 
-        scrollbar.pack(
-            side=tk.RIGHT,
-            fill=tk.Y,
+        scrollbar.grid(
+            row=0,
+            column=1,
+            sticky="ns",
         )
 
         self.listbox.bind(
@@ -912,19 +918,23 @@ class LinkBrowserApp:
             command=self.detail_canvas.yview,
         )
 
+        self.detail_host.columnconfigure(0, weight=1)
+        self.detail_host.rowconfigure(0, weight=1)
+
         self.detail_canvas.configure(
             yscrollcommand=detail_scrollbar.set,
         )
 
-        self.detail_canvas.pack(
-            side=tk.LEFT,
-            fill=tk.BOTH,
-            expand=True,
+        self.detail_canvas.grid(
+            row=0,
+            column=0,
+            sticky="nsew",
         )
 
-        detail_scrollbar.pack(
-            side=tk.RIGHT,
-            fill=tk.Y,
+        detail_scrollbar.grid(
+            row=0,
+            column=1,
+            sticky="ns",
         )
 
         self.detail_inner = tk.Frame(
@@ -1200,10 +1210,17 @@ class LinkBrowserApp:
             undo=True,
         )
 
-        self.entry_text.pack(
-            fill=tk.BOTH,
-            expand=True,
+        editor.columnconfigure(0, weight=1)
+        editor.rowconfigure(0, weight=1)
+
+        entry_scrollbar = ttk.Scrollbar(
+            editor,
+            orient="vertical",
+            command=self.entry_text.yview,
         )
+        self.entry_text.configure(yscrollcommand=entry_scrollbar.set)
+        self.entry_text.grid(row=0, column=0, sticky="nsew")
+        entry_scrollbar.grid(row=0, column=1, sticky="ns")
         self.entry_text.bind("<FocusIn>", lambda e: editor.config(highlightbackground=C["focus"]))
         self.entry_text.bind("<FocusOut>", lambda e: editor.config(highlightbackground=C["line"]))
 

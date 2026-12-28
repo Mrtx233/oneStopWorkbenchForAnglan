@@ -46,6 +46,8 @@ oneStopWorkbenchForAnglan 是一组以本地文件为数据交换载体的 Pytho
 - [子项目：链接库](#子项目链接库)
 - [子项目：WordPress 图片下载器](#子项目wordpress-图片下载器)
 - [子项目：商品数据转换工具](#子项目商品数据转换工具)
+- [子项目：商品描述编辑器（JSON / CSV）](#子项目商品描述编辑器json--csv)
+- [子项目：商品快速预览](#子项目商品快速预览)
 - [子项目：商品颜色识别与复核](#子项目商品颜色识别与复核)
 - [模块与数据约定](#模块与数据约定)
 - [验证与常见问题](#验证与常见问题)
@@ -57,12 +59,14 @@ oneStopWorkbenchForAnglan 是一组以本地文件为数据交换载体的 Pytho
 | 子项目 | 所在目录 | 主要用途 | 启动入口 |
 |---|---|---|---|
 | 商品采集与定价工作台 | [Json Crawler system](<Json Crawler system/>) | 分类链接采集、商品清洗、款式整理、切分、定价及 WooCommerce 导出 | `Json Crawler system/main.py` |
-| 链接库 | [Utils/Assembly line](<Utils/Assembly line/>) | 按批次和分类管理来源网站，记录审核状态、审核人和备注 | `Utils/Assembly line/jsonl_gui.py` |
-| WordPress 图片下载器 | [Utils/Image Downloader](<Utils/Image Downloader/>) | 从 WP CSV 下载图片，生成指向目标站点的新 CSV 和失败清单 | `Utils/Image Downloader/Image Downloader.py` |
-| 商品数据转换工具 | [Utils/switch_tool](Utils/switch_tool/) | 价格库覆盖检查、WP 还原、SKU 维护、CSV 切分、图片链接精简、JSON 尺码调整 | `Utils/switch_tool/switch_gui.py` |
-| 商品颜色识别与复核 | [Utils/Product color recognition](<Utils/Product color recognition/>) | 下载编号图片，以本地规则匹配颜色，浏览器内人工确认并保存 JSON | `download_images.py`、`color_matcher.py` |
+| 链接库 | [Utils/Assembly line](<Utils/Assembly line/>) | 按批次和分类管理来源网站，记录审核状态、审核人和备注 | `Utils/Assembly line/链接库.py` |
+| WordPress 图片下载器 | [Utils/Image Downloader](<Utils/Image Downloader/>) | 从 WP CSV 下载图片，生成指向目标站点的新 CSV 和失败清单 | `Utils/Image Downloader/图片下载器.py` |
+| 商品数据转换工具 | [Utils/switch_tool](Utils/switch_tool/) | 价格库覆盖检查、WP 还原、SKU 维护、CSV 切分、图片链接精简、JSON 尺码调整 | `Utils/switch_tool/数据转换工具.py` |
+| 商品描述编辑器（JSON / CSV） | [Utils/Description Design](<Utils/Description Design/>) | 按后缀自动识别 JSON 或 CSV，查看、编辑、批量处理商品描述并另存导出（CSV 仅 `variable` / `simple` 行可改） | `Utils/Description Design/商品描述编辑器.py` |
+| 商品快速预览 | [Utils/Product Overview](<Utils/Product Overview/>) | 读取 WooCommerce CSV 与同级 `-images` 目录，按商品预览颜色图/细节图、颜色×尺码价格，并可删除图片（CSV 引用与本地文件） | `Utils/Product Overview/商品预览.py` |
+| 商品颜色识别与复核 | [Utils/Product color recognition](<Utils/Product color recognition/>) | 下载编号图片，以本地规则匹配颜色，浏览器内人工确认并保存 JSON | `颜色图片下载.py`、`颜色识别复核.py` |
 
-三个桌面工具各自在自己的目录中放置一份 `workbench_ui.py`，界面模块彼此独立维护。链接库使用同目录下的 `Utils/Assembly line/jsonl_store.py` 读写数据。`Anglan_Crawler_Data/` 用于存放本机业务数据，已被 Git 忽略，新检出仓库时可以自行创建。
+链接库、WordPress 图片下载器、商品数据转换工具、商品描述编辑器（JSON / CSV 通用）和商品快速预览各自在工具目录中放置一份 `workbench_ui.py`，界面模块彼此独立维护。链接库使用同目录下的 `Utils/Assembly line/jsonl_store.py` 读写数据。`Anglan_Crawler_Data/` 用于存放本机业务数据，已被 Git 忽略，新检出仓库时可以自行创建。
 
 ## 系统架构与模块协作
 
@@ -76,6 +80,8 @@ flowchart TB
         CrawlerUI[主采集工作台 Tkinter]
         LinkUI[来源链接库 Tkinter]
         SwitchUI[转换工具 Tkinter]
+        DescUI[商品描述编辑器 Tkinter]
+        PreviewUI[商品快速预览 Tkinter]
         ImageUI[图片下载器 Tkinter]
         ColorUI[颜色复核 HTML]
     end
@@ -83,6 +89,7 @@ flowchart TB
     Controller --> Worker[worker 独立子进程]
     Worker --> Stages[六个阶段处理模块]
     SwitchUI --> Features[八个转换功能模块]
+    DescUI --> DescModules[描述批量处理与渲染模块]
     ImageUI --> Downloader[ImageDownloader]
     LinkUI --> Store[jsonl_store]
     ColorUI --> HTTP[本地 ThreadingHTTPServer]
@@ -90,6 +97,8 @@ flowchart TB
     Platform --> Recognition[本地颜色特征与全局分配]
     Stages --> Files[本地 JSON CSV 与图片资产]
     Features --> Files
+    DescModules --> Files
+    PreviewUI --> Files
     Downloader --> Files
     Store --> JSONL[来源链接 JSONL]
     Platform --> ReviewFiles[结果 JSON 与进度 JSON]
@@ -108,7 +117,7 @@ flowchart TB
 
 | 能力 | 共享关系 | 维护含义 |
 |---|---|---|
-| 桌面工具主题与控件 | 链接库、独立下载器、转换工具各自使用所在目录的 `workbench_ui.py` | 三份代码独立修改，调整后只影响对应工具 |
+| 桌面工具主题与控件 | 链接库、独立下载器、转换工具、商品描述编辑器（JSON / CSV 通用）、商品快速预览各自使用所在目录的 `workbench_ui.py` | 各份代码独立修改，调整后只影响对应工具 |
 | 链接数据读写 | 链接库使用 `Utils/Assembly line/jsonl_store.py` | 读写保护集中在存储模块 |
 | 主工作台商品模型与清洗 | 阶段二和后续阶段使用 `common/` | 字段和清洗语义需沿处理链一致 |
 | 图片下载 | 主工作台和独立下载器分别实现 | 超时、缓存校验、重试和停止语义存在差异 |
@@ -127,7 +136,7 @@ flowchart TB
 ### 运行要求
 
 - **Python 3.10 或更新版本**。建议在仓库根目录创建独立虚拟环境。
-- **Tkinter 与图形桌面**：主工作台、链接库、独立图片下载器、转换工具使用 Tkinter。
+- **Tkinter 与图形桌面**：主工作台、链接库、独立图片下载器、转换工具、商品描述编辑器与商品快速预览使用 Tkinter。
 - **Chrome 或 Edge**：主工作台的链接采集、商品采集通过 DrissionPage 驱动 Chromium 系浏览器。浏览器自动探测路径按 Windows 常见安装位置配置；其他环境需显式指定浏览器路径。
 - **本地代理**：两个浏览器采集阶段固定使用 `http://127.0.0.1:7897`，采集前需确保该代理可用。
 - **普通浏览器**：颜色复核平台使用 Python 启动本地 HTTP 服务并打开浏览器，前端无需 Node.js 或构建步骤。
@@ -170,20 +179,26 @@ Python 标准库中的 `tkinter`、`csv`、`json`、`threading`、`concurrent.fu
 .\.venv\Scripts\python.exe "Json Crawler system/main.py"
 
 # 来源网站链接库
-.\.venv\Scripts\python.exe "Utils/Assembly line/jsonl_gui.py"
+.\.venv\Scripts\python.exe "Utils/Assembly line/链接库.py"
 
 # 独立 WordPress 图片下载器
-.\.venv\Scripts\python.exe "Utils/Image Downloader/Image Downloader.py"
+.\.venv\Scripts\python.exe "Utils/Image Downloader/图片下载器.py"
 
 # 八合一商品数据转换工具
-.\.venv\Scripts\python.exe "Utils/switch_tool/switch_gui.py"
+.\.venv\Scripts\python.exe "Utils/switch_tool/数据转换工具.py"
+
+# 商品描述编辑器（打开时按后缀自动识别 JSON / CSV）
+.\.venv\Scripts\python.exe "Utils/Description Design/商品描述编辑器.py"
+
+# 商品快速预览（预览商品图片与价格，可删除图片引用及本地文件；依赖 Pillow，可在命令后附 CSV 路径）
+.\.venv\Scripts\python.exe "Utils/Product Overview/商品预览.py"
 
 # 颜色工具：先下载图片，再启动复核平台；不传路径时会提示输入
-.\.venv\Scripts\python.exe "Utils/Product color recognition/download_images.py"
-.\.venv\Scripts\python.exe "Utils/Product color recognition/color_matcher.py"
+.\.venv\Scripts\python.exe "Utils/Product color recognition/颜色图片下载.py"
+.\.venv\Scripts\python.exe "Utils/Product color recognition/颜色识别复核.py"
 ```
 
-目录和文件名包含空格，命令中的路径需要保留引号。颜色工具接受命令行参数，其余上述入口直接启动桌面窗口。
+目录和文件名包含空格，命令中的路径需要保留引号。颜色工具接受命令行参数，商品快速预览可附带 CSV 路径作为参数，其余上述入口直接启动桌面窗口。
 
 ### 首次部署验证
 
@@ -234,33 +249,51 @@ oneStopWorkbenchForAnglan/
 │   └── README.md                        主工作台详细规则与文件说明
 ├── Utils/
 │   ├── Assembly line/                   来源网站链接库
-│   │   ├── jsonl_gui.py                 界面、录入与审核操作
+│   │   ├── 链接库.py                    界面、录入与审核操作
 │   │   ├── jsonl_store.py               安全读写 JSONL 链接库
 │   │   ├── workbench_ui.py              链接库界面控件与配色
 │   │   ├── links.jsonl                  界面实际读写的链接数据
 │   │   └── links.csv                    仓库中保留的 CSV 数据文件
+│   ├── Description Design/              商品描述编辑器（JSON / CSV 通用）
+│   │   ├── 商品描述编辑器.py            启动入口
+│   │   ├── description_editor.py        统一主界面与交互（按文件格式自动适配）
+│   │   ├── document.py                  统一文档模型（JSON / CSV 适配层与分发）
+│   │   ├── csv_store.py                 CSV 读写层（BOM / 换行 / 列定位）
+│   │   ├── html_format.py               HTML 格式化、压缩与规整
+│   │   ├── html_renderer.py             内置近似渲染器与浏览器预览文档
+│   │   ├── batch_delete.py              整句 / 关键词批量删除
+│   │   ├── batch_insert.py              批量新增内容
+│   │   ├── product_attributes.py        一键添加属性列表（options / Attribute 列）
+│   │   ├── workbench_ui.py              深色主题与控件样式
+│   │   ├── icon.ico / icon.png          应用与窗口图标
+│   │   └── README.md                    详细使用与打包说明
 │   ├── Image Downloader/
-│   │   ├── Image Downloader.py          独立下载核心与 GUI
+│   │   ├── 图片下载器.py                独立下载核心与 GUI
 │   │   └── workbench_ui.py              图片下载器界面控件与配色
 │   ├── switch_tool/
-│   │   ├── switch_gui.py               启动入口
+│   │   ├── 数据转换工具.py              启动入口
 │   │   ├── gui.py                      八个功能的统一界面
-│   │   ├── workbench_ui.py              转换工具界面控件与配色
+│   │   ├── workbench_ui.py             转换工具界面控件与配色
 │   │   ├── constants.py                价格库、列名、默认参数
 │   │   ├── utils.py                    表格、SKU、价格与转义工具
 │   │   ├── theme.py                    主题配置
 │   │   └── features/                   八个独立业务模块
+│   ├── Product Overview/                商品快速预览与图片删除
+│   │   ├── 商品预览.py                  启动入口与三栏界面
+│   │   ├── product_data.py              读取 WP CSV、聚合变体、图片映射、删除引用与本地文件
+│   │   ├── workbench_ui.py              复用链接库同款深色主题
+│   │   └── preview_settings.json        自动生成：上次打开的 CSV、图片目录与窗口尺寸
 │   ├── Product color recognition/
-│   │   ├── download_images.py          图片下载、单色补图与拼图入口
-│   │   ├── color_matcher.py            复核服务、标注与进度保存
-│   │   ├── local_color_recognition.py  颜色特征与自动分配算法
-│   │   ├── product_data.py             数据校验、路径、原子写与拼图
-│   │   ├── ui/index.html               本地复核页面
-│   │   └── README.md                   颜色工具使用与保存规则
+│   │   ├── 颜色图片下载.py              图片下载、单色补图与拼图入口
+│   │   ├── 颜色识别复核.py              复核服务、标注与进度保存
+│   │   ├── local_color_recognition.py   颜色特征与自动分配算法
+│   │   ├── product_data.py              数据校验、路径、原子写与拼图
+│   │   ├── ui/index.html                本地复核页面
+│   │   └── README.md                    颜色工具使用与保存规则
 └── Anglan_Crawler_Data/                 本机业务数据目录，可自行创建
 ```
 
-运行后主工作台可能生成 `Json Crawler system/user_settings.json`。`.venv/`、`__pycache__/` 和 IDE 配置属于本机运行环境。
+运行后主工作台可能生成 `Json Crawler system/user_settings.json`，商品快速预览可能生成 `Utils/Product Overview/preview_settings.json`。`.venv/`、`__pycache__/` 和 IDE 配置属于本机运行环境。
 
 ## 推荐工作流程
 
@@ -748,7 +781,7 @@ CSV/
 
 ## 子项目：链接库
 
-**目录：** `Utils/Assembly line/`。**入口：** `jsonl_gui.py`。
+**目录：** `Utils/Assembly line/`。**入口：** `链接库.py`。
 
 用于管理准备审核或采集的来源网站。界面按“批次 → 分类 → 链接”浏览，支持搜索与状态过滤、查看详情、复制链接，以及批量设置审核状态、备注和审核人。新链接默认为“未使用”，预设状态包括“已送审”“审核未通过”“通过”“404”“量少”等，也支持自定义状态。
 
@@ -767,7 +800,7 @@ https://another.example/collections/shoes 鞋类
 
 | 文件 | 作用 |
 |---|---|
-| `jsonl_gui.py` | 界面、浏览树、输入解析、去重与审核字段更新 |
+| `链接库.py` | 界面、浏览树、输入解析、去重与审核字段更新 |
 | `links.jsonl` | GUI 固定读写的数据文件，每行一个 JSON 对象 |
 | `links.csv` | 仓库保留的数据文件，当前 GUI 不读取或同步它 |
 | `jsonl_store.py` | JSONL 读取、损坏行保留、外部改动检测与原子保存 |
@@ -812,7 +845,7 @@ https://another.example/collections/shoes 鞋类
 
 ## 子项目：WordPress 图片下载器
 
-**目录：** `Utils/Image Downloader/`。**入口：** `Image Downloader.py`。
+**目录：** `Utils/Image Downloader/`。**入口：** `图片下载器.py`。
 
 用于处理已经生成的 WooCommerce CSV，也可以单独处理包含 `Images` 列的 CSV。界面填写 CSV 路径、目标 WordPress HTTPS 地址和 `1～50` 个下载线程。
 
@@ -884,7 +917,7 @@ https://another.example/collections/shoes 鞋类
 
 ## 子项目：商品数据转换工具
 
-**目录：** `Utils/switch_tool/`。**入口：** `switch_gui.py`。
+**目录：** `Utils/switch_tool/`。**入口：** `数据转换工具.py`。
 
 一个 Tkinter 窗口内提供八个独立操作，适用于已有商品表或 JSON 的检查与整理。文件操作支持情况以各功能为准。
 
@@ -914,7 +947,7 @@ https://another.example/collections/shoes 鞋类
 
 | 文件 | 作用 |
 |---|---|
-| `switch_gui.py` | 薄入口，准备包路径并调用 GUI 的 `main()` |
+| `数据转换工具.py` | 薄入口，准备包路径并调用 GUI 的 `main()` |
 | `gui.py` | 导航、表单、后台处理、日志窗口和各功能接入 |
 | `constants.py` | 价格库、十字段表头、默认分组列、份数、保留图片数及尺码预设 |
 | `utils.py` | 编码探测、CSV / Excel 读取、价格解析、SKU 生成及 styles 转义 |
@@ -977,6 +1010,100 @@ XLSX 只修改活动工作表的 `src_links` 单元格。覆盖模式先复制�
 
 默认备份使用时间戳与唯一后缀，随后临时文件加原子替换；单个对象输入经保存后会成为数组。发生单文件解析或写入异常时计入失败并继续处理其他文件。
 
+## 子项目：商品描述编辑器（JSON / CSV）
+
+**目录：** `Utils/Description Design/`。**入口：** `商品描述编辑器.py`。单个 Tkinter 桌面工具，只依赖 Python 标准库，在工具栏「打开文件」中按后缀自动识别格式：`.json` 面向 V2 采集汇总 JSON（编辑 `body_html`），`.csv` 面向 WooCommerce 商品 CSV（编辑描述列，仅 `variable` / `simple` 行可改）。对描述 HTML 做**查看渲染、源码编辑、批量处理、规整另存**。详细说明见 [Description Design README](<Utils/Description Design/README.md>)。
+
+### 界面与操作
+
+- **三栏布局**：左栏商品/行列表（ID、标题、字数、修改标记，支持搜索与「有描述 / 全部行 / 已修改」过滤）；中栏 HTML 源码编辑区（载入时格式化换行缩进，保存/导出时压回紧凑单行）；右栏近似所见即所得渲染预览，精确效果用「浏览器预览」生成临时 HTML 并在系统浏览器打开。
+- **工具栏**：`打开文件`（JSON / CSV）/ 保存修改 / 导出（打开后按格式显示「导出 JSON」或「导出 CSV」）/ `描述列` 下拉（仅 CSV 可用）/ `匹配 [整句|关键词]` / 检查相同描述 / 批量新增 / 一键添加属性 / 浏览器预览。
+- **快捷键**：`Ctrl+S` 保存修改，`Alt+↑/↓` 切换商品或行；切换、打开新文件或退出时有未保存修改会提示。
+- **保存与导出**：「保存修改」只更新内存并标记已修改，不直接写盘；「导出」另存为 `<原文件名>_edited_YYYYMMDD_HHMMSS.<原后缀>`，原文件不被修改。
+
+### 批量功能
+
+| 功能 | 行为 |
+|---|---|
+| 检查相同描述 + 批量删除 | 在源码区选中文字后检查命中项（可勾选 / 全选 / 全不选）。「整句」按块级段落纯文本完全一致匹配，选中多个 `<p>` 时要求同时包含；「关键词」按实际选中文字匹配，凡纯文本包含该关键词的段落命中（忽略大小写），删除时删掉整段。段落范围含 `p`、`li`、`h1`~`h6`、`blockquote`、`dt`、`dd`、`figcaption`、`pre`，`<table>` 不参与。纯文本比对会剥标签、还原 HTML 实体、压缩空白。扫描范围为全部目标记录：JSON 为全部记录，CSV 仅 `variable` / `simple` 行。 |
+| 批量新增 | 输入 HTML 或纯文本：纯文本自动包成 `<p>...</p>` 并压缩空白，HTML 先规整为紧凑单行；追加到描述末尾，已含该内容（纯文本比对）则跳过。JSON 作用于全部记录；CSV 仅追加到 `variable` / `simple` 行。 |
+| 一键添加属性 | 按 `title`/`Name` 与颜色、尺码等选项生成 `<ul><li>Name: ...</li><li>Color: ...</li><li>Size: ...</li></ul>`，插到描述最前面；值以 `, ` 分隔并做 HTML 转义；**不去重**，重复点击会再次前插。JSON 属性来自 `options`；CSV 属性来自 `Attribute N name` / `Attribute N value(s)` 列。 |
+
+删除、追加或前插后都会对整条描述执行一次 `normalize_html` 规整；规范单行 HTML 幂等。
+
+### 两种格式的数据规则差异
+
+| 项目 | JSON（`.json`） | CSV（`.csv`） |
+|---|---|---|
+| 输入 | 顶层为商品记录数组的 JSON；读取 `body_html`、`title`、`md5`、`url`、`fennei`、`options` 等字段 | 带表头的 CSV；描述列自动识别 `Description` / `description` / `body_html` / `商品描述`，可在「描述列」下拉切换 |
+| 作用范围 | 全部记录 | **仅 `Type` 为 `variable` 或 `simple` 的行**；`variation` 等行描述继承自父商品，源码区只读，批量操作、导出规整与手动编辑都会跳过；缺少 `Type` 列时禁用批量操作 |
+| 属性来源 | `options` 数组：字典取键按原顺序作为值，列表直接作为值 | `Attribute N name` / `Attribute N value(s)` 列；无 WooCommerce 属性列时提示且不改数据 |
+| 编码与写回 | 导出 UTF-8 无 BOM、`ensure_ascii=False`、`indent=2`，保持记录顺序与字段顺序，仅改 `body_html` | 支持 UTF-8（含/不含 BOM）与 GB18030 读取；写出保持原文件 BOM 与 CRLF/LF 风格，表头、行序、列数及描述列以外的单元格逐格保留 |
+| 额外依赖/资源 | 无 | 仅标准库；带 `icon.ico`、`icon.png`，打包 exe 时内嵌图标 |
+
+CSV 把描述写入后更新的是描述列，描述内容与其他 CSV 列一样只通过另存的 `_edited_` 文件落盘，不覆盖输入文件。统一的 `document.py` 让两种格式共用同一套界面、批量处理与导出流程；打开文件时按后缀（大小写不敏感）自动分发，不支持的类型会给出提示而不加载。
+
+### 文件职责
+
+| 文件 | 职责 |
+|---|---|
+| `Description Design/商品描述编辑器.py` | 启动入口 |
+| `Description Design/description_editor.py` | 统一主界面与交互：列表 / 源码 / 预览、打开保存导出、批量删除、批量新增、一键属性 |
+| `Description Design/document.py` | 统一文档模型：`load_document` 按后缀分发；`JsonDocument` / `CsvDocument` 适配层负责字段访问、类型规则、属性来源、统计与导出 |
+| `Description Design/csv_store.py` | CSV 读写层：BOM / 换行检测、列定位、行序与列数保持、序列化 |
+| `Description Design/html_format.py`、`html_renderer.py` | `format_html` / `minify_html` / `normalize_html`；内置近似渲染器（含 Unicode 框线表格）与浏览器预览文档 |
+| `Description Design/batch_delete.py`、`batch_insert.py`、`product_attributes.py` | 不依赖 tkinter 的纯函数模块：段落匹配删除、追加去重、属性块生成（`options` 与 CSV 属性列） |
+| `Description Design/workbench_ui.py` | 深色主题色板与 Tk 控件样式 |
+| `Description Design/icon.ico`、`icon.png` | 应用与窗口图标 |
+
+## 子项目：商品快速预览
+
+**目录：** `Utils/Product Overview/`。**入口：** `商品预览.py`。依赖 **Pillow**（`requirements.txt` 已包含），需使用装有 Pillow 的解释器启动；可在命令后附一份 WooCommerce CSV 路径直接打开。
+
+### 输入与图片关联
+
+- 读取一份 WooCommerce 导出 CSV（`Type=variable` 为商品主体、`Type=variation` 为变体，按 `variation.Parent == variable.SKU` 聚合）。`Attribute 1` 视为颜色、`Attribute 2` 视为尺码，颜色与尺码值按声明顺序去重。
+- 自动定位图片目录：按 CSV 文件名去掉 `-imageOK-*` 或 `_cleaned` 后缀后拼上 `-images`；找不到时可在界面点击「图片目录」手动指定。图片 URL 按文件名与目录内文件匹配。
+- **图片归属划分**：
+  - **颜色主图（已绑定颜色选项）**：图片来自该颜色变体的 `variation.Images`；仅当整款商品所有变体都没有图片时，才按 `variable.Images` 前 N 张与颜色顺序兜底匹配。
+  - **细节图（未绑定颜色选项）**：`variable.Images` 中扣除各颜色主图后剩余的图片（细节图、场景图等）。
+- 价格矩阵按 `(颜色, 尺码)` 从变体行读取 `Sale price` 与 `Regular price`；价格差按变体分别展示，不假定同款统一。
+
+### 界面
+
+- **顶部**：打开 CSV、图片目录、当前 CSV 名称与统计（款数、变体数、颜色图/细节图数量、匹配图片数）。
+- **左栏**：图文列表（缩略图 + 名称 + 价格区间 / 颜色数 / 变体数），支持关键词搜索（名称、SKU、分类、颜色）、分类筛选、虚拟滚动与缩略图懒加载。
+- **中栏**：大图预览（按窗口自适应）、商品标题与「第 x/N 款 · 颜色数/尺码数/变体数/图数」、上一款/下一款；下方缩略图条按「颜色主图在前、细节图在后」分组，组间留白并以竖线分隔：颜色主图实线框、标签为颜色名，细节图虚线框、标签为「细节图」，当前图金框高亮；图多时出现横向滚动条。大图左上角徽标标注「颜色主图 · 颜色名」或「产品细节图 · 未绑定颜色选项」。支持「打开原图」「所在文件夹」与双击打开原图。
+- **右栏**：SKU、发布状态、分类、变体数、库存；颜色 chips（点击切到对应颜色主图，无图颜色置灰描边并提示该颜色暂无绑定图片）；颜色 × 尺码价格矩阵（有 `Sale price` 时绿字显示售价并划线 `Regular price`，否则显示 `Regular price`，缺价显示 `—`；行列多时内部双向滚动）；「图片归属」统计与颜色主图/细节图张数；描述按 HTML `<li>` 解析为要点，`:` 结尾行加粗作小标题；整列可滚动。
+- **键盘**：`↑/↓` 切换商品（输入框聚焦时自动让出），`←/→` 切换图片。
+- 记住上次打开的 CSV、图片目录与窗口尺寸（写入 `preview_settings.json`）。
+
+### 删除图片（CSV 引用与本地文件）
+
+缩略图条右上角「删除当前图」会修改 CSV 中的图片 URL，并在 CSV 写回成功后同步删除对应的本地图片文件：
+
+| 删除对象 | 修改范围 |
+|---|---|
+| 细节图（未绑定颜色） | 仅从主体行（`Type=variable`）的 `Images` 列移除该 URL，变体行不动 |
+| 颜色主图（绑定颜色） | 同时从主体行，以及该颜色全部变体行（`Type=variation`、`Parent=主体SKU`、`Attribute 1 value(s)=该颜色`）的 `Images` 列移除该 URL |
+
+- 删除颜色主图**不会删除颜色选项和变体行**，该颜色只是变为无绑定图片；删除后不再用位置兜底把别的颜色图错配给它。
+- 确认弹窗会列出图片类型、主体行剩余张数、受影响变体行数、颜色与本地文件处理方式，默认选项为「否」。
+- **本地图片文件**：CSV 写回成功后，若该文件名在当前 CSV 的其他行/列中已无引用，则删除图片目录中的同名文件；若仍被其他记录引用则保留本地文件；文件不存在或未找到图片目录时仅移除 CSV 引用。删除本地文件不可恢复（`.bak` 只备份 CSV）。
+- 写入前检查 CSV 大小与修改时间，检测到外部改动时拦截并提示重新打开。
+- 写前备份固定为单份 `<原 CSV 文件名>.bak`：同一会话首次删除时写入，后续删除沿用不重复生成；新开会话首次删除时刷新同一份备份。界面状态栏会注明「已更新 / 沿用」。
+- 写回保留原文件编码（UTF-8 BOM）、CRLF 换行与引号格式，仅修改受影响行的 `Images` 列，其他列和其他行不动；使用临时文件加 `os.replace` 原子替换。无损往返写回与原文件逐字节一致。
+- 删除后刷新商品列表并保留当前搜索词、分类筛选与选中商品，停留在相邻图片；状态栏显示本地文件是否已同步删除、保留或未找到。
+
+### 文件职责
+
+| 文件 | 职责 |
+|---|---|
+| `商品预览.py` | 启动入口与三栏界面：列表、大图、缩略图条、颜色 chips、价格矩阵、描述渲染、删除确认流程 |
+| `product_data.py` | 纯数据层：读取 WP CSV、聚合 variable+variation、颜色→图片映射、价格矩阵、图片归属划分、`plan_image_delete` / `apply_image_delete` 删除计划与原子写回、`delete_local_image` 本地文件删除与引用保留判断 |
+| `workbench_ui.py` | 复用链接库同款深色工作台主题与控件样式 |
+| `preview_settings.json` | 运行时自动生成的本地设置（上次 CSV、图片目录、窗口尺寸），可删除 |
+
 ## 子项目：商品颜色识别与复核
 
 **目录：** `Utils/Product color recognition/`。详细操作见 [颜色工具 README](<Utils/Product color recognition/README.md>)。
@@ -989,17 +1116,17 @@ XLSX 只修改活动工作表的 `src_links` 单元格。覆盖模式先复制�
 
 ```powershell
 # 下载并生成拼图：默认会将单色商品的空颜色图补为第一张相册图，写回输入 JSON
-.\.venv\Scripts\python.exe "Utils/Product color recognition/download_images.py" "D:/data/products.json"
+.\.venv\Scripts\python.exe "Utils/Product color recognition/颜色图片下载.py" "D:/data/products.json"
 
 # 已有标注进度或希望保持输入 JSON 不变时，使用此选项
-.\.venv\Scripts\python.exe "Utils/Product color recognition/download_images.py" "D:/data/products.json" --no-fill-single
+.\.venv\Scripts\python.exe "Utils/Product color recognition/颜色图片下载.py" "D:/data/products.json" --no-fill-single
 
 # 启动复核平台，默认使用 JSON 旁的 images/
-.\.venv\Scripts\python.exe "Utils/Product color recognition/color_matcher.py" "D:/data/products.json"
+.\.venv\Scripts\python.exe "Utils/Product color recognition/颜色识别复核.py" "D:/data/products.json"
 
 # 自定义图片目录与结果路径；下载与复核应使用同一个图片目录
-.\.venv\Scripts\python.exe "Utils/Product color recognition/download_images.py" "D:/data/products.json" "D:/data/product-images" --no-fill-single
-.\.venv\Scripts\python.exe "Utils/Product color recognition/color_matcher.py" "D:/data/products.json" --images-dir "D:/data/product-images" --output "D:/data/reviewed.json"
+.\.venv\Scripts\python.exe "Utils/Product color recognition/颜色图片下载.py" "D:/data/products.json" "D:/data/product-images" --no-fill-single
+.\.venv\Scripts\python.exe "Utils/Product color recognition/颜色识别复核.py" "D:/data/products.json" --images-dir "D:/data/product-images" --output "D:/data/reviewed.json"
 ```
 
 服务监听 `127.0.0.1` 的随机可用端口，启动后自动打开浏览器，地址也会打印在终端。保持终端运行；按 `Ctrl+C` 关闭服务。
@@ -1017,7 +1144,7 @@ XLSX 只修改活动工作表的 `src_links` 单元格。覆盖模式先复制�
 
 ### 图片准备与缓存契约
 
-`download_images.py` 默认使用 8 个下载线程、最多 3 次请求尝试和 30 秒请求超时。下载前先验证商品结构、图片任务、商品目录以及重复 `md5` 的图片列表；验证通过后才执行可能写回原 JSON 的单色补图。
+`颜色图片下载.py` 默认使用 8 个下载线程、最多 3 次请求尝试和 30 秒请求超时。下载前先验证商品结构、图片任务、商品目录以及重复 `md5` 的图片列表；验证通过后才执行可能写回原 JSON 的单色补图。
 
 | 情况 | 处理规则 | 对输入的影响 |
 |---|---|---|
@@ -1126,11 +1253,11 @@ score = adjusted_delta_e + 25 × (1 - target_share) + quality_penalty
 
 | 入口 | 参数 | 约定 |
 |---|---|---|
-| `download_images.py` | `[json_file] [output_dir]` | 不传 JSON 时交互输入；图片默认放在 JSON 旁 `images/` |
-| `download_images.py` | `--no-fill-single` | 关闭单色空链接补齐，保持原 JSON 不变 |
-| `color_matcher.py` | `[json_file] [images_dir_pos]` | 图片默认从 JSON 旁 `images/` 读取 |
-| `color_matcher.py` | `--images-dir` | 图片目录的另一种指定方式，不能与位置参数同时使用 |
-| `color_matcher.py` | `--output` | 默认 `<输入名>_manual_labeled.json`，不能覆盖原输入 |
+| `颜色图片下载.py` | `[json_file] [output_dir]` | 不传 JSON 时交互输入；图片默认放在 JSON 旁 `images/` |
+| `颜色图片下载.py` | `--no-fill-single` | 关闭单色空链接补齐，保持原 JSON 不变 |
+| `颜色识别复核.py` | `[json_file] [images_dir_pos]` | 图片默认从 JSON 旁 `images/` 读取 |
+| `颜色识别复核.py` | `--images-dir` | 图片目录的另一种指定方式，不能与位置参数同时使用 |
+| `颜色识别复核.py` | `--output` | 默认 `<输入名>_manual_labeled.json`，不能覆盖原输入 |
 
 页面与服务的交互接口用于本机复核前端或本地集成：
 
@@ -1152,8 +1279,8 @@ POST 请求体上限为 1 MiB，主体必须是 JSON 对象；商品和图片索
 
 | 文件 | 作用 |
 |---|---|
-| `download_images.py` | 命令行参数、单色补图、多色下载、缓存复用、清单与拼图生成 |
-| `color_matcher.py` | 本地 HTTP 服务、商品状态、自动任务、人工分配、确认与进度保存 |
+| `颜色图片下载.py` | 命令行参数、单色补图、多色下载、缓存复用、清单与拼图生成 |
+| `颜色识别复核.py` | 本地 HTTP 服务、商品状态、自动任务、人工分配、确认与进度保存 |
 | `local_color_recognition.py` | 颜色名称解析、图像特征、背景处理、色差计算和全局分配 |
 | `product_data.py` | Color 维度识别、商品路径校验、原子输出与公共拼图函数 |
 | `ui/index.html` | 无需构建的复核前端、颜色译名、筛选、预览和快捷键 |
@@ -1169,8 +1296,11 @@ POST 请求体上限为 1 MiB，主体必须是 JSON 对象；商品和图片索
 | `Utils/Image Downloader/workbench_ui.py` | 独立图片下载器自己的配色、字体选择和 Tkinter / ttk 控件素材与样式 |
 | `Utils/switch_tool/workbench_ui.py` | 商品转换工具自己的配色、系统字体选择、`WorkbenchNav` 导航、Tkinter / ttk 控件素材与样式 |
 | `Utils/Assembly line/jsonl_store.py` | 链接库使用的 JSONL 容器，支持保留异常源行、SHA-256 外部改动检测、损坏源文件备份、同目录临时文件与原子替换 |
+| `Utils/Description Design/workbench_ui.py` | 商品描述编辑器（JSON / CSV 通用）的配色、字体与 Tkinter / ttk 控件样式 |
+| `Utils/Product Overview/workbench_ui.py` | 商品快速预览的配色与控件样式（复用链接库同款主题，目录内独立维护） |
+| `Utils/Product Overview/product_data.py` | 商品预览的 WP CSV 读取、变体聚合、颜色/细节图归属、价格矩阵及图片引用删除写回 |
 
-主工作台另有 `ui/theme.py`、`ui/glass.py` 和 `common/`，颜色平台则使用自身 HTML 界面。移动工具时需连同工具目录中的 `workbench_ui.py` 一起保留。
+主工作台另有 `ui/theme.py`、`ui/glass.py` 和 `common/`，颜色平台则使用自身 HTML 界面。移动工具时需连同工具目录中的 `workbench_ui.py` 一起保留；商品快速预览还需保留 `product_data.py`，商品描述编辑器需带上同目录的 `document.py`、`csv_store.py`、`icon.ico`、`icon.png` 等全部模块。
 
 ### 商品 JSON
 
@@ -1360,15 +1490,19 @@ WP CSV 使用 `Type`、`SKU`、`Parent`、`Name`、`Images`、`Sale price`、`Re
 | 颜色平台打不开或布局资源缺失 | 使用终端打印的本地地址，并确认保留完整 `ui/index.html`；修改页面后重启服务并刷新 |
 | 链接库提示文件已被外部修改 | 重新打开链接库读取最新文件，再执行编辑保存 |
 | 保存时报文件占用 | 关闭占用 CSV / XLSX 的 Excel、WPS 或其他编辑程序后重试 |
+| 商品快速预览提示缺少 Pillow 或无法启动 | 使用装有 Pillow 的解释器（安装 `requirements.txt` 的环境），并确认 `Utils/Product Overview/` 下 `商品预览.py`、`product_data.py`、`workbench_ui.py` 齐全 |
+| 快速预览找不到图片目录 | 检查 CSV 文件名与同级 `-images` 目录是否符合 `-imageOK-` / `_cleaned` 命名规律，或在界面点击「图片目录」手动指定 |
 
 ### 修改代码时的定位
 
 - 调整采集或清洗规则：查看 `Json Crawler system/stages/01_*`、`02_*` 和 `common/`。
 - 调整款式、拆色和表格字段：查看 `03_data_analysis/`，同步核对 `03_1_split/`、`04_price_export/` 的字段读取。
 - 调整主流程定价：查看 `04_price_export/00_pricing_config.py`、`12_match_prices.py`；转换工具的检查价格库另在 `Utils/switch_tool/constants.py`。
-- 调整图片下载：分别核对主工作台 `04_1_image_downloader/20_downloader.py` 与独立 `Image Downloader.py`。
-- 桌面工具界面样式分别位于三个工具目录中的 `workbench_ui.py`，主采集界面的素材与主题在自身 `ui/`。
-- 调整颜色算法或复核页面：分别查看 `local_color_recognition.py` 与 `ui/index.html`，数据和进度保存逻辑位于 `color_matcher.py`。
+- 调整图片下载：分别核对主工作台 `04_1_image_downloader/20_downloader.py` 与独立 `图片下载器.py`。
+- 调整描述编辑、批量删除/新增或属性块规则：查看 `Utils/Description Design/` 下的 `description_editor.py`、`document.py`、`batch_*.py`、`product_attributes.py`（JSON 与 CSV 共用同一套界面与批量逻辑；CSV 的字段访问、Type 限制与 BOM/换行保持由 `document.py` 的 `CsvDocument` 与 `csv_store.py` 负责，且只允许编辑 `variable` / `simple` 行）。
+- 调整商品快速预览的解析、图片归属或删除规则：数据层在 `Utils/Product Overview/product_data.py`，界面交互在 `商品预览.py`；改删除规则时同步核对备份、外部改动校验与本地文件保留判断。
+- 桌面工具界面样式分别位于各工具目录的 `workbench_ui.py`，主采集界面的素材与主题在自身 `ui/`。
+- 调整颜色算法或复核页面：分别查看 `local_color_recognition.py` 与 `ui/index.html`，数据和进度保存逻辑位于 `颜色识别复核.py`。
 
 ## 运行维护与数据恢复
 
@@ -1405,6 +1539,8 @@ WP CSV 使用 `Type`、`SKU`、`Parent`、`Name`、`Images`、`Sale price`、`Re
 | JSON 尺码修改 | 是 | 默认唯一时间戳备份，再原子替换；可关闭备份 |
 | 颜色图片下载单色补齐 | 默认是 | 验证后写回原 JSON；`--no-fill-single` 保持源文件只读 |
 | 颜色平台保存 | 不改原 JSON | 结果和进度分别原子替换，并校验摘要；双文件不具备整体事务性 |
+| 商品描述编辑器（JSON / CSV） | 不改原文件 | 「保存修改」只更新内存；「导出」另存为 `_edited_时间戳` 新文件，原文件不动 |
+| 商品快速预览删除图片引用 | 是，修改输入 CSV 并删除本地图片 | 写前校验 CSV 大小与修改时间；固定单份 `<CSV>.bak` 备份（同一会话首次写入、后续沿用，新会话首次刷新）；仅改受影响行 `Images` 列，临时文件加 `os.replace` 原子替换；CSV 写回成功后删除不再被其他记录引用的本地图片文件（仍被引用则保留，文件删除不可恢复） |
 
 原子替换保护的是单次目标文件更新，不能代替历史备份、跨文件一致性或跨进程锁。主工作台公共写入器在 Windows `PermissionError` 下最多尝试替换 5 次，等待按 0.2 秒递增；若目标长期被占用，仍会失败并报告。
 
@@ -1454,12 +1590,14 @@ WP CSV 使用 `Type`、`SKU`、`Parent`、`Name`、`Images`、`Sale price`、`Re
 | 款式维度、转义、拆色身份 | `03_data_analysis/`、`common/styles_codec.py` | 切分 JSON 匹配、价格解析、WP 属性及转换工具独立编解码 |
 | 库价、价差或尺码梯度 | `04_price_export/00_pricing_config.py`、`12_match_prices.py` | 低价例外、参考价优先级、审计列、未用价统计 |
 | WP 表头、属性、SKU | `04_price_export/14_export_wp.py` | WP 还原、SKU 检查 / 更新、两份下载器及平台导入 |
-| 图片下载或链接格式 | 集成 `20_downloader.py` 与独立 `Image Downloader.py` | 两套重试、缓存、返回值和 CSV 写入协议 |
-| 来源链接字段与持久化 | `Utils/Assembly line/jsonl_gui.py`、`Utils/Assembly line/jsonl_store.py` | 旧行兼容、唯一 ID、损坏行保留、摘要冲突检测 |
+| 图片下载或链接格式 | 集成 `20_downloader.py` 与独立 `图片下载器.py` | 两套重试、缓存、返回值和 CSV 写入协议 |
+| 来源链接字段与持久化 | `Utils/Assembly line/链接库.py`、`Utils/Assembly line/jsonl_store.py` | 旧行兼容、唯一 ID、损坏行保留、摘要冲突检测 |
 | 独立转换功能 | `switch_tool/features/` 与 `gui.py` | 对应参数校验、后台执行、输出命名与覆盖行为 |
 | 颜色识别规则 | `local_color_recognition.py` | 近似色、未知色、重复 URL、质量阈值及人工优先 |
-| 颜色状态 / 保存协议 | `color_matcher.py`、`product_data.py` | 旧版进度、源摘要、结果摘要、资源守恒及并发提交 |
-| 桌面 GUI 样式 | `Utils/Assembly line/workbench_ui.py`、`Utils/Image Downloader/workbench_ui.py`、`Utils/switch_tool/workbench_ui.py` | 三个入口各自维护一份，不互相覆盖 |
+| 颜色状态 / 保存协议 | `颜色识别复核.py`、`product_data.py` | 旧版进度、源摘要、结果摘要、资源守恒及并发提交 |
+| 描述批量处理与渲染 | `Utils/Description Design/` | 批量删除/追加规则、HTML 规整幂等性、JSON/CSV 自动识别、CSV 的 `variable` / `simple` 行限制及 BOM/换行保持 |
+| 商品预览与图片引用删除 | `Utils/Product Overview/product_data.py`、`商品预览.py` | 颜色主图/细节图归属、价格矩阵、删除时主体行与变体行联动、单份 `.bak` 备份及外部改动校验 |
+| 桌面 GUI 样式 | 各工具目录的 `workbench_ui.py` | 各入口独立维护一份，不互相覆盖 |
 
 ### 阶段扩展与动态模块约束
 

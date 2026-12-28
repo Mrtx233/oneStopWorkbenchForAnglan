@@ -4,8 +4,8 @@
 
 ```powershell
 python -m pip install "Pillow>=9.1"
-python "Utils/Product color recognition/download_images.py" "D:/data/products.json"
-python "Utils/Product color recognition/color_matcher.py" "D:/data/products.json"
+python "Utils/Product color recognition/颜色图片下载.py" "D:/data/products.json"
+python "Utils/Product color recognition/颜色识别复核.py" "D:/data/products.json"
 ```
 
 也可以不带参数启动两个入口，按提示粘贴路径；支持资源管理器复制的带引号路径。下载器不再假定脚本旁存在某个特定网站的 JSON。

@@ -3,10 +3,10 @@
 """商品图片本地颜色识别、人工复核与手动标注平台。
 
 用法:
-    python "Utils/Product color recognition/color_matcher.py" products.json images
-    python "Utils/Product color recognition/color_matcher.py"
+    python "Utils/Product color recognition/颜色识别复核.py" products.json images
+    python "Utils/Product color recognition/颜色识别复核.py"
 
-图片路径按 download_images.py 的规则解析：<图片目录>/<md5>/<images索引:03d>.(jpg|png)。
+图片路径按 颜色图片下载.py 的规则解析：<图片目录>/<md5>/<images索引:03d>.(jpg|png)。
 启动后在浏览器中逐商品查看拼图，可先运行本地识别，再确认或手动调整。
 自动成功结果写入输出 JSON，未成功结果仅保存候选和原因，人工操作优先。
 原始 JSON 保留不变；识别来源和复核状态保存在兼容旧版的进度文件中。
@@ -234,7 +234,7 @@ class ManualLabelPlatform:
                 except (OSError, ValueError):
                     sheet_url = None
                 if not folder or not folder.is_dir():
-                    sheet_error = 'MD5 图片文件夹不存在；请先运行 download_images.py。'
+                    sheet_error = 'MD5 图片文件夹不存在；请先运行 颜色图片下载.py。'
                 elif not cells:
                     sheet_error = '此商品没有可用的编号图片。'
                 elif not sheet_url:
@@ -632,7 +632,7 @@ def main() -> int:
         parser.error(f"JSON 文件不存在：{json_path}")
     images_root = Path(_clean_pasted_path(str(images_dir or json_path.parent / "images"))).expanduser().resolve()
     if not images_root.is_dir():
-        parser.error(f"图片目录不存在：{images_root}；请先运行 download_images.py")
+        parser.error(f"图片目录不存在：{images_root}；请先运行 颜色图片下载.py")
     output_path = Path(_clean_pasted_path(str(
         args.output or json_path.with_name(json_path.stem + "_manual_labeled.json")))).expanduser().resolve()
     if output_path == json_path:

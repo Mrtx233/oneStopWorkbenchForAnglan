@@ -1,25 +1,24 @@
 # -*- coding: utf-8 -*-
-"""商品描述编辑器（tkinter 桌面版）。
+"""商品描述编辑器（tkinter 桌面版，JSON / CSV 自动识别）。
 
-读取 V2 商品汇总 JSON（商品记录列表），对每条记录的 `body_html` 做：
-查看渲染、编辑源码、批量处理、写回导出。
+打开文件时按后缀自动选择底层格式：
+- `.json`：V2 商品汇总 JSON（商品记录数组），编辑每条记录的 `body_html`；
+- `.csv`：WooCommerce 商品 CSV，编辑描述列（默认 `Description`），
+  且只允许 `Type` 为 variable / simple 的行参与编辑与批量处理。
+
+共同的界面与功能：
 - 左侧：商品列表（搜索 / 过滤），中间：HTML 源码编辑，右侧：HTML 近似渲染预览。
-- 导出由 Python 直接写文件（UTF-8 + 2 空格缩进），只改 `body_html`，其余字段原样保留。
-- 需要查看与浏览器完全一致的真实效果时，点“浏览器预览”生成临时 HTML 并用系统浏览器打开。
-
-渲染说明：tkinter 无 HTML 引擎，右侧用内置轻量渲染器把常见标签
-(p/h1-h5/strong/em/ul/li/br/hr/font/span/div/section/spz-accordion) 映射为
-Text 的字体与缩进，做到“近似所见即所得”；精确效果以浏览器预览为准。
+- 源码读出时格式化为多行缩进，保存/导出时统一压回紧凑单行。
+- 导出另存为 `<原文件名>_edited_YYYYMMDD_HHMMSS.<后缀>`，不覆盖原文件：
+  JSON 保持对象数组、2 空格缩进与字段原样；CSV 保持表头、行序、列数、BOM 与换行风格，
+  只改描述列。
+- 精确渲染用「浏览器预览」生成临时 HTML 文档并用系统浏览器打开。
 """
 
-import json
 import os
-import re
 import sys
 import tempfile
 import webbrowser
-from datetime import datetime
-from html.parser import HTMLParser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
@@ -29,11 +28,10 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from workbench_ui import (
-    BG, SIDE, SURFACE, INPUT, SOFT, RAISED, HOVER, LINE, TEXT, MUTED,
-    PRIMARY, PRIMARY_HOVER, ON_PRIMARY, FOCUS, SELECTION, SELECTION_FG,
-    DISABLED_FG, DANGER, apply_workbench_controls, choose_font, MONO_FONTS,
+    BG, SURFACE, INPUT, TEXT, MUTED, FOCUS, SELECTION, SELECTION_FG,
+    RAISED, LINE, apply_workbench_controls, choose_font, MONO_FONTS,
 )
-
+from document import DocumentError, load_document
 from html_renderer import HtmlRenderer, build_browser_html
 from html_format import format_html, normalize_html
 from batch_delete import (
@@ -41,7 +39,8 @@ from batch_delete import (
     contains_keyword, remove_segments_containing,
 )
 from batch_insert import normalize_block, append_content
-from product_attributes import option_attribute_pairs, build_attribute_block, prepend_block
+from product_attributes import build_attribute_block, prepend_block
+
 
 class DescriptionEditor(tk.Tk):
     def __init__(self):
@@ -55,11 +54,11 @@ class DescriptionEditor(tk.Tk):
         self.configure(bg=BG)
         apply_workbench_controls(self)
         self._style_treeview()
+        self._apply_window_icon()
 
         # ---- 状态 ----
-        self.rows = []       # 商品记录列表；每条为 JSON 对象，描述字段为 body_html
-        self.file_path = ""
-        self.current = -1
+        self.doc = None             # JsonDocument / CsvDocument，按文件后缀加载
+        self.current = -1           # 当前行索引（数据行，从 0 开始）
         self.dirty = False
         self.changed = set()
         self.filter_mode = "desc"
@@ -68,12 +67,13 @@ class DescriptionEditor(tk.Tk):
         self._preview_job = None
         self._loading = False
         self.renderer = HtmlRenderer()
-        self.match_keys = []      # 当前检查所用的段落纯文本 key 列表（选区覆盖的所有段）
-        self.match_hits = []      # 命中行号列表
-        self.match_vars = {}      # 清单窗口里 行号 -> BooleanVar
-        self.match_mode = tk.StringVar(value="整句")  # 匹配方式：整句 / 关键词
-        self.match_mode_value = "sentence"  # 当前检查所用模式：sentence / keyword
-        self.match_keyword = ""             # 关键词模式下当前选中的关键词
+        self.match_keys = []
+        self.match_hits = []
+        self.match_vars = {}
+        self.match_mode = tk.StringVar(value="整句")
+        self.match_mode_value = "sentence"
+        self.match_keyword = ""
+        self.desc_column_var = tk.StringVar(value="")
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -84,6 +84,23 @@ class DescriptionEditor(tk.Tk):
     # ------------------------------------------------------------------
     # UI
     # ------------------------------------------------------------------
+    def _apply_window_icon(self):
+        """为窗口标题栏设置图标（未打包时取同目录 icon.png，打包后取资源目录）。"""
+        bases = [Path(getattr(sys, "_MEIPASS", "")), HERE]
+        for base in bases:
+            if not base:
+                continue
+            png = base / "icon.png"
+            if not png.exists():
+                continue
+            try:
+                photo = tk.PhotoImage(file=str(png))
+                self.iconphoto(True, photo)
+                self._window_icon = photo  # 保持引用，避免被垃圾回收
+                return
+            except Exception:
+                continue
+
     def _style_treeview(self):
         st = ttk.Style(self)
         st.configure("Treeview", background=SURFACE, fieldbackground=INPUT,
@@ -93,38 +110,18 @@ class DescriptionEditor(tk.Tk):
         st.map("Treeview", background=[("selected", SELECTION)],
                foreground=[("selected", SELECTION_FG)])
 
-    # ---- 记录字段访问（JSON 记录） ----
-    @staticmethod
-    def _desc(r):
-        """商品描述：JSON 记录的 body_html 字段。"""
-        return str(r.get("body_html") or "")
-
-    @staticmethod
-    def _set_desc(r, value):
-        """写回 body_html 字段。"""
-        r["body_html"] = value
-
-    @staticmethod
-    def _title(r):
-        """商品名称：JSON 记录的 title 字段。"""
-        return str(r.get("title") or "")
-
-    @staticmethod
-    def _ident(r):
-        """列表显示的短标识：优先取 md5 前 8 位，其次取 URL 末段。"""
-        md5 = str(r.get("md5") or "").strip()
-        if md5:
-            return md5[:8]
-        url = str(r.get("url") or "").strip()
-        return url.rstrip("/").rsplit("/", 1)[-1] if url else ""
-
     def _build_ui(self):
-        # 顶部工具栏
         bar = ttk.Frame(self, padding=(12, 10))
         bar.pack(fill="x")
-        ttk.Button(bar, text="打开 JSON", command=self.open_file).pack(side="left")
+        ttk.Button(bar, text="打开文件", command=self.open_file).pack(side="left")
         ttk.Button(bar, text="保存修改", style="Primary.TButton", command=self.save_current).pack(side="left", padx=6)
-        ttk.Button(bar, text="导出 JSON", command=self.export_json).pack(side="left")
+        self.btn_export = ttk.Button(bar, text="导出", command=self.export_file, state="disabled")
+        self.btn_export.pack(side="left")
+        ttk.Label(bar, text="描述列", style="Muted.TLabel").pack(side="left", padx=(12, 2))
+        self.cmb_desc_col = ttk.Combobox(bar, textvariable=self.desc_column_var,
+                                         state="disabled", width=18)
+        self.cmb_desc_col.pack(side="left")
+        self.cmb_desc_col.bind("<<ComboboxSelected>>", self._on_desc_column_changed)
         ttk.Label(bar, text="匹配", style="Muted.TLabel").pack(side="left", padx=(10, 2))
         self.cmb_match_mode = ttk.Combobox(bar, textvariable=self.match_mode,
                                            values=("整句", "关键词"), state="readonly", width=6)
@@ -138,11 +135,10 @@ class DescriptionEditor(tk.Tk):
         self.lbl_stat = ttk.Label(bar, text="")
         self.lbl_stat.pack(side="right")
 
-        # 主体三栏
         main = ttk.PanedWindow(self, orient="horizontal")
         main.pack(fill="both", expand=True, padx=12, pady=(0, 6))
 
-        # 左：列表
+        # 左：行列表
         left = ttk.Frame(main, width=300)
         head = ttk.Frame(left, padding=(0, 0, 0, 6))
         head.pack(fill="x")
@@ -225,10 +221,52 @@ class DescriptionEditor(tk.Tk):
         ttk.Label(self.status, text="Ctrl+S 保存 · Alt+↑/↓ 切换", style="Muted.TLabel").pack(side="right")
 
     # ------------------------------------------------------------------
+    # 文档访问（统一走 document.py，不直接碰 JSON / CSV 底层结构）
+    # ------------------------------------------------------------------
+    def _desc(self, i):
+        return self.doc.desc(i) if self.doc else ""
+
+    def _set_desc(self, i, value):
+        if self.doc:
+            self.doc.set_desc(i, value)
+
+    def _title(self, i):
+        return self.doc.title(i) if self.doc else ""
+
+    def _ident(self, i):
+        return self.doc.ident(i) if self.doc else ""
+
+    def _display_ident(self, i):
+        return self.doc.display_ident(i) if self.doc else ""
+
+    def _row_type(self, i):
+        return self.doc.row_type(i) if self.doc else ""
+
+    def _is_target_row(self, i):
+        """批量操作目标行：CSV 仅 variable / simple；JSON 全部记录。"""
+        return self.doc.is_target_row(i) if self.doc else False
+
+    def _target_indices(self):
+        return self.doc.target_indices() if self.doc else []
+
+    def _require_batch(self, action):
+        """批量类操作的统一前置检查：已打开文件、可批量、已定位描述列。"""
+        if not self.doc:
+            messagebox.showinfo(action, "请先打开一个商品文件（JSON / CSV）。")
+            return False
+        reason = self.doc.batch_block_reason()
+        if reason:
+            messagebox.showinfo(action, reason)
+            return False
+        if not self.doc.has_desc_column:
+            messagebox.showinfo(action, "尚未选择描述列，请在顶部「描述列」下拉框选择。")
+            return False
+        return True
+
+    # ------------------------------------------------------------------
     # 过滤 / 列表
     # ------------------------------------------------------------------
     def _update_filter_buttons(self):
-        # 用 relief 模拟选中态（clam 主题下 Button 无 selected 状态）
         for key, b in self.filter_btns.items():
             b.configure(style="Primary.TButton" if key == self.filter_mode else "TButton")
 
@@ -242,20 +280,20 @@ class DescriptionEditor(tk.Tk):
         self.render_list()
 
     def visible_rows(self):
+        if not self.doc:
+            return []
         out = []
         q = self.query.strip().lower()
-        for i, r in enumerate(self.rows):
-            if self.filter_mode == "desc" and not self._desc(r).strip():
-                continue
+        for i in range(self.doc.row_count):
+            if self.filter_mode == "desc":
+                if self.doc.restrict_by_type and not self._is_target_row(i):
+                    continue
+                if not self._desc(i).strip():
+                    continue
             if self.filter_mode == "changed" and i not in self.changed:
                 continue
-            if q:
-                haystack = " ".join((
-                    self._title(r), str(r.get("url") or ""),
-                    str(r.get("fennei") or ""), str(r.get("md5") or ""),
-                )).lower()
-                if q not in haystack:
-                    continue
+            if q and q not in self.doc.search_haystack(i):
+                continue
             out.append(i)
         return out
 
@@ -264,14 +302,13 @@ class DescriptionEditor(tk.Tk):
             self.tree.delete(item)
         self.visible = self.visible_rows()
         self.lbl_listmeta.configure(text=f"{len(self.visible)} 条")
-        for i in self.visible:
-            r = self.rows[i]
-            ident = self._ident(r) or "(无 ID)"
-            name = self._title(r)
-            length = len(self._desc(r))
-            flag = "●" if i in self.changed else ""
-            self.tree.insert("", "end", iid=str(i), values=(ident, name, length, flag))
-        if self.current >= 0:
+        if self.doc:
+            for i in self.visible:
+                flag = "●" if i in self.changed else ""
+                self.tree.insert("", "end", iid=str(i),
+                                 values=(self._display_ident(i), self._title(i),
+                                         len(self._desc(i)), flag))
+        if self.current >= 0 and str(self.current) in self.tree.get_children():
             self.tree.selection_set(str(self.current))
             self.tree.see(str(self.current))
 
@@ -284,38 +321,68 @@ class DescriptionEditor(tk.Tk):
     # ------------------------------------------------------------------
     # 行操作
     # ------------------------------------------------------------------
-    def load_row(self, i):
-        if i == self.current:
-            return
-        if self.dirty and not messagebox.askyesno("未保存", "当前行有未保存的修改，确定切换吗？"):
-            self.tree.selection_set(str(self.current))
-            return
-        if self.dirty:
-            self.save_current()
-        self.current = i
-        r = self.rows[i]
-        raw = self._desc(r)
+    def _show_editor_content(self, raw, title=""):
+        """把紧凑 HTML 规整并格式化到源码区，同时同步渲染预览。"""
         normalized = normalize_html(raw)
-        # 读出时先规整为紧凑单行，再格式化为多行便于阅读与编辑；写回时统一规整为单行。
         val = format_html(normalized)
         self._loading = True
         self.src.configure(state="normal")
         self.src.delete("1.0", "end")
         self.src.insert("1.0", val)
         self.src.edit_modified(False)
-        # 源码区保持可编辑：加载后用户即可直接修改（最初只读预览遗留的 disabled 会挡住输入）
+        # 源码区保持可编辑：载入后用户即可直接修改。
         self._loading = False
         self.dirty = False
         self.lbl_srcmeta.configure(text=f"显示 {len(val)} 字符 · 写回 {len(normalized)} 字符")
-        self.lbl_current.configure(text=f"当前: {self._title(r) or self._ident(r) or '—'}")
+        if title:
+            self.lbl_current.configure(text=f"当前: {title}")
         self.render_preview(val)
         self._update_state()
+
+    def _show_non_target_row(self, i):
+        """CSV 非 variable / simple 行没有 Description，源码区只读并给出说明。"""
+        self._loading = True
+        self.src.configure(state="normal")
+        self.src.delete("1.0", "end")
+        self.src.insert(
+            "1.0",
+            f"该行 Type 为「{self._row_type(i) or '未知'}」，不是 variable / simple，\n"
+            "按规则不含 Description，禁止新增或编辑描述。",
+        )
+        self.src.configure(state="disabled")
+        self.src.edit_modified(False)
+        self._loading = False
+        self.dirty = False
+        self.lbl_srcmeta.configure(text="不可编辑")
+        self.lbl_current.configure(text=f"当前: {self._title(i) or self._ident(i)}")
+        self.render_preview("")
+        self._update_state()
+
+    def load_row(self, i):
+        if not self.doc or i == self.current:
+            return
+        if self.dirty and not messagebox.askyesno("未保存", "当前行有未保存的修改，确定切换吗？"):
+            if str(self.current) in self.tree.get_children():
+                self.tree.selection_set(str(self.current))
+            return
+        if self.dirty:
+            self.save_current()
+            if self.dirty:
+                # 保存失败（例如 CSV 尚未选择描述列）时不切换，避免丢失编辑内容。
+                if str(self.current) in self.tree.get_children():
+                    self.tree.selection_set(str(self.current))
+                return
+        self.current = i
+        if not self.doc.editable(i):
+            self._show_non_target_row(i)
+            return
+        self._show_editor_content(self._desc(i), self._title(i) or self._ident(i) or "—")
 
     def _on_source_modified(self, _event=None):
         if self._loading or not self.src.edit_modified():
             return
         self.src.edit_modified(False)
-        if self.current < 0:
+        if self.current < 0 or not self.doc or not self.doc.editable(self.current):
             return
         self.dirty = True
         text = self.src.get("1.0", "end-1c")
@@ -326,11 +393,17 @@ class DescriptionEditor(tk.Tk):
         self._preview_job = self.after(280, lambda: self.render_preview(text))
 
     def save_current(self):
-        if self.current < 0 or not self.dirty:
+        if self.current < 0 or not self.dirty or not self.doc:
             return
-        # 编辑区是格式化后的多行文本，写回时统一规整为紧凑单行，写入记录的 body_html。
+        if not self.doc.has_desc_column:
+            messagebox.showinfo("保存修改", "尚未选择描述列，请在顶部「描述列」下拉框选择后再保存。")
+            return
+        if not self.doc.editable(self.current):
+            self.dirty = False
+            self._update_state()
+            return
         compact = normalize_html(self.src.get("1.0", "end-1c"))
-        self._set_desc(self.rows[self.current], compact)
+        self._set_desc(self.current, compact)
         self.changed.add(self.current)
         self.dirty = False
         self._update_state()
@@ -381,13 +454,9 @@ class DescriptionEditor(tk.Tk):
         self.status_config(text=f"已在浏览器打开预览：{path}")
 
     # ------------------------------------------------------------------
-    # 批量删除相同描述
+    # 检查相同描述 + 批量删除
     # ------------------------------------------------------------------
     def _selected_keys(self):
-        """从源码区选区取出覆盖的所有段，自动剥标签得到纯文本 key 列表。
-
-        返回 (keys, 原因)：成功时 keys 为非空列表、原因为 None；失败时 keys 为 None。
-        """
         if self.current < 0:
             return None, "请先选中一条商品"
         try:
@@ -404,7 +473,6 @@ class DescriptionEditor(tk.Tk):
         segs = segments_in_range(source, start, end)
         if not segs:
             return None, "选区不在完整段落内，请选择包含 <p>…</p> 等段落的文字"
-        # 同一段文本只保留一次，保持原文顺序
         keys = []
         for _raw, plain, _s, _e in segs:
             if plain not in keys:
@@ -412,7 +480,6 @@ class DescriptionEditor(tk.Tk):
         return keys, None
 
     def _selected_plain_text(self):
-        """取源码区**实际选中的文字**（而非整段）并剥标签归一化；失败返回 (None, 原因)。"""
         if self.current < 0:
             return None, "请先选中一条商品"
         try:
@@ -425,9 +492,11 @@ class DescriptionEditor(tk.Tk):
         return text, None
 
     def check_duplicates(self):
-        """按当前匹配方式（整句 / 关键词）扫描商品，弹出可勾选的命中清单。"""
         if self.dirty:
             self.save_current()
+        if not self._require_batch("检查相同描述"):
+            return
+        targets = self._target_indices()
         if self.match_mode.get() == "关键词":
             keyword, err = self._selected_plain_text()
             if keyword is None:
@@ -436,14 +505,10 @@ class DescriptionEditor(tk.Tk):
             self.match_mode_value = "keyword"
             self.match_keyword = keyword
             self.match_keys = []
-            # 命中条件：描述里存在纯文本包含关键词的段（忽略大小写）。
-            hits = [i for i, r in enumerate(self.rows)
-                    if contains_keyword(self._desc(r), keyword)]
+            hits = [i for i in targets if contains_keyword(self._desc(i), keyword)]
             self.match_hits = hits
             if not hits:
-                messagebox.showinfo(
-                    "检查相同描述",
-                    f"没有找到含关键词“{keyword[:80]}”的商品。")
+                messagebox.showinfo("检查相同描述", f"没有找到含关键词“{keyword[:80]}”的商品。")
                 return
             self._show_match_dialog([], hits)
             return
@@ -454,9 +519,8 @@ class DescriptionEditor(tk.Tk):
         self.match_mode_value = "sentence"
         self.match_keyword = ""
         self.match_keys = keys
-        # 命中条件：描述里含全部选中段（纯文本比对，忽略 <br>/<span> 差异）。
-        hits = [i for i, r in enumerate(self.rows)
-                if all(contains_key(self._desc(r), k) for k in keys)]
+        hits = [i for i in targets
+                if all(contains_key(self._desc(i), k) for k in keys)]
         self.match_hits = hits
         if not hits:
             messagebox.showinfo(
@@ -466,7 +530,6 @@ class DescriptionEditor(tk.Tk):
         self._show_match_dialog(keys, hits)
 
     def _show_match_dialog(self, keys, hits):
-        """列出命中商品，逐条可勾选，默认全选。"""
         dlg = tk.Toplevel(self)
         dlg.title("检查相同描述")
         dlg.geometry("820x560")
@@ -505,18 +568,16 @@ class DescriptionEditor(tk.Tk):
 
         self.match_vars = {}
         for i in hits:
-            r = self.rows[i]
             var = tk.BooleanVar(value=True)
             self.match_vars[i] = var
-            row = ttk.Frame(inner, padding=(4, 6))
-            row.pack(fill="x")
-            ident = self._ident(r) or "—"
-            name = self._title(r)
+            r = ttk.Frame(inner, padding=(4, 6))
+            r.pack(fill="x")
             tag = "（当前）" if i == self.current else ""
-            ttk.Checkbutton(row, variable=var).pack(side="left")
-            info = ttk.Frame(row)
+            ttk.Checkbutton(r, variable=var).pack(side="left")
+            info = ttk.Frame(r)
             info.pack(side="left", fill="x", expand=True, padx=(8, 0))
-            ttk.Label(info, text=f"{name}  {ident}{tag}", style="Section.TLabel").pack(anchor="w")
+            ttk.Label(info, text=f"{self._title(i)}  {self._display_ident(i)}{tag}",
+                      style="Section.TLabel").pack(anchor="w")
 
         btns = ttk.Frame(dlg, padding=(14, 12))
         btns.pack(fill="x", side="bottom")
@@ -532,45 +593,32 @@ class DescriptionEditor(tk.Tk):
                    command=lambda: self._apply_batch_delete(dlg)).pack(side="right", padx=6)
 
     def _apply_batch_delete(self, dlg):
-        """对勾选商品删除全部匹配段，写回内存并标记已修改。"""
         keys = list(self.match_keys)
         keyword_mode = self.match_mode_value == "keyword"
         keyword = self.match_keyword
-        targets = [i for i, var in self.match_vars.items() if var.get()]
+        targets = [i for i, var in self.match_vars.items()
+                   if var.get() and self._is_target_row(i)]
         if not targets:
             messagebox.showinfo("批量删除", "没有勾选任何商品。", parent=dlg)
             return
-        removed_rows = 0
-        removed_segs = 0
+        removed_rows = removed_segs = 0
         for i in targets:
-            raw = self._desc(self.rows[i])
+            raw = self._desc(i)
             if keyword_mode:
                 new, n_total = remove_segments_containing(raw, keyword)
             else:
-                new = raw
-                n_total = 0
+                new, n_total = raw, 0
                 for key in keys:
                     new, n = remove_segments(new, key)
                     n_total += n
             if n_total:
-                self._set_desc(self.rows[i], normalize_html(new))
+                self._set_desc(i, normalize_html(new))
                 self.changed.add(i)
                 removed_rows += 1
                 removed_segs += n_total
         dlg.destroy()
-        # 当前行若被删除，刷新源码与预览，避免显示旧内容。
         if self.current in targets:
-            raw = self._desc(self.rows[self.current])
-            val = format_html(normalize_html(raw))
-            self._loading = True
-            self.src.configure(state="normal")
-            self.src.delete("1.0", "end")
-            self.src.insert("1.0", val)
-            self.src.edit_modified(False)
-            self._loading = False
-            self.dirty = False
-            self.lbl_srcmeta.configure(text=f"显示 {len(val)} 字符 · 写回 {len(raw)} 字符")
-            self.render_preview(val)
+            self._show_editor_content(self._desc(self.current))
         self.match_keys = []
         self.match_hits = []
         self.match_vars = {}
@@ -581,14 +629,12 @@ class DescriptionEditor(tk.Tk):
         self.status_config(text=f"已从 {removed_rows} 个商品删除 {removed_segs} 处描述（导出后写入文件）")
 
     # ------------------------------------------------------------------
-    # 批量新增描述内容
+    # 批量新增
     # ------------------------------------------------------------------
     def batch_insert(self):
-        """弹出输入框，把输入内容追加到全部商品描述末尾。"""
         if self.dirty:
             self.save_current()
-        if not self.rows:
-            messagebox.showinfo("批量新增", "请先打开一个商品 JSON。")
+        if not self._require_batch("批量新增"):
             return
         dlg = tk.Toplevel(self)
         dlg.title("批量新增描述")
@@ -603,7 +649,7 @@ class DescriptionEditor(tk.Tk):
                       selectforeground=SELECTION_FG, font=(self.FONT_MONO, 11),
                       relief="flat", padx=10, pady=8)
         box.pack(fill="both", expand=True, padx=14)
-        ttk.Label(dlg, text="将追加到全部商品描述末尾（已含该内容的自动跳过）",
+        ttk.Label(dlg, text=self.doc.insert_scope_hint(),
                   style="Muted.TLabel", wraplength=600).pack(anchor="w", padx=14, pady=(6, 4))
         btns = ttk.Frame(dlg, padding=(14, 12))
         btns.pack(fill="x")
@@ -612,111 +658,100 @@ class DescriptionEditor(tk.Tk):
                    command=lambda: self._apply_batch_insert(dlg, box.get("1.0", "end-1c"))).pack(side="right", padx=6)
 
     def _apply_batch_insert(self, dlg, text):
-        """把输入内容追加到目标商品描述末尾，已含的跳过，写回内存并标记已修改。"""
         block = normalize_block(text)
         if not block:
             messagebox.showinfo("批量新增", "请输入要新增的内容。", parent=dlg)
             return
         added = skipped = 0
         touched = set()
-        for i, r in enumerate(self.rows):
-            raw = self._desc(r)
-            new, ok = append_content(raw, block)
+        target_indices = self._target_indices()
+        for i in target_indices:
+            new, ok = append_content(self._desc(i), block)
             if ok:
-                self._set_desc(r, new)
+                self._set_desc(i, new)
                 self.changed.add(i)
                 touched.add(i)
                 added += 1
             else:
                 skipped += 1
+        skipped_by_type = self.doc.row_count - len(target_indices)
         dlg.destroy()
-        # 当前行若被改动，刷新源码与预览，避免显示旧内容。
         if self.current in touched:
-            raw = self._desc(self.rows[self.current])
-            val = format_html(normalize_html(raw))
-            self._loading = True
-            self.src.configure(state="normal")
-            self.src.delete("1.0", "end")
-            self.src.insert("1.0", val)
-            self.src.edit_modified(False)
-            self._loading = False
-            self.dirty = False
-            self.lbl_srcmeta.configure(text=f"显示 {len(val)} 字符 · 写回 {len(raw)} 字符")
-            self.render_preview(val)
+            self._show_editor_content(self._desc(self.current))
         self.render_list()
         self._update_state()
         if added:
-            self.status_config(text=f"已为 {added} 个商品新增内容（跳过已含 {skipped} 个，导出后写入文件）")
+            if self.doc.kind == "csv":
+                msg = (f"已为 {added} 个 variable/simple 商品新增内容"
+                       f"（已含跳过 {skipped} 个，按类型跳过 {skipped_by_type} 个，导出后写入文件）")
+            else:
+                msg = f"已为 {added} 个商品新增内容（跳过已含 {skipped} 个，导出后写入文件）"
+            self.status_config(text=msg)
         else:
             messagebox.showinfo("批量新增", f"没有商品需要新增：{skipped} 个均已含该内容。")
 
     # ------------------------------------------------------------------
-    # 一键添加商品属性
+    # 一键添加属性
     # ------------------------------------------------------------------
     def add_product_attributes(self):
-        """给全部商品描述最前面插入 Name + options 属性列表（不去重）。"""
         if self.dirty:
             self.save_current()
-        if not self.rows:
-            messagebox.showinfo("一键添加属性", "请先打开一个商品 JSON。")
+        if not self._require_batch("一键添加属性"):
+            return
+        ok, msg = self.doc.attribute_check()
+        if not ok:
+            messagebox.showinfo("一键添加属性", msg)
             return
         added = 0
         touched = set()
-        for i, r in enumerate(self.rows):
-            name = self._title(r)
-            pairs = option_attribute_pairs(r.get("options"))
-            block = build_attribute_block(name, pairs)
+        for i in self._target_indices():
+            block = build_attribute_block(self._title(i), self.doc.attribute_pairs(i))
             if not block:
                 continue
-            raw = self._desc(r)
-            self._set_desc(r, prepend_block(raw, block))
+            self._set_desc(i, prepend_block(self._desc(i), block))
             self.changed.add(i)
             touched.add(i)
             added += 1
-        # 当前行若被改动，刷新源码与预览，避免显示旧内容。
         if self.current in touched:
-            raw = self._desc(self.rows[self.current])
-            val = format_html(normalize_html(raw))
-            self._loading = True
-            self.src.configure(state="normal")
-            self.src.delete("1.0", "end")
-            self.src.insert("1.0", val)
-            self.src.edit_modified(False)
-            self._loading = False
-            self.dirty = False
-            self.lbl_srcmeta.configure(text=f"显示 {len(val)} 字符 · 写回 {len(raw)} 字符")
-            self.render_preview(val)
+            self._show_editor_content(self._desc(self.current))
         self.render_list()
         self._update_state()
         if added:
-            self.status_config(text=f"已为 {added} 个商品在描述开头加入属性列表（导出后写入文件）")
+            scope = "variable/simple 商品" if self.doc.kind == "csv" else "商品"
+            self.status_config(text=f"已为 {added} 个{scope}在描述开头加入属性列表（导出后写入文件）")
         else:
             messagebox.showinfo("一键添加属性", "没有可添加属性的商品。")
 
     # ------------------------------------------------------------------
-    def open_file(self):
-        if self.dirty and not messagebox.askyesno("未保存", "当前有未保存的修改，打开新文件会丢失，确定继续吗？"):
+    # 打开 / 导出
+    # ------------------------------------------------------------------
+    def _on_desc_column_changed(self, _event=None):
+        if not self.doc or self.doc.kind != "csv":
             return
-        path = filedialog.askopenfilename(
-            title="选择商品 JSON",
-            filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
-        )
-        if not path:
+        if self.dirty and not messagebox.askyesno("未保存", "当前行有未保存的修改，切换描述列会丢失，确定继续吗？"):
+            self.desc_column_var.set(self.doc.desc_column)
             return
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-        except Exception as e:
-            messagebox.showerror("读取失败", str(e))
+        label = self.desc_column_var.get()
+        if not self.doc.set_desc_column(label):
             return
-        if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
-            messagebox.showerror("错误", "JSON 格式不对：应为商品记录列表（对象数组）")
+        self.current = -1
+        self.dirty = False
+        self.changed = set()
+        self.render_list()
+        self._show_editor_content("")
+        self.src.configure(state="disabled")
+        self._update_stat()
+        if self.visible:
+            self.load_row(self.visible[0])
+
+    def _update_stat(self):
+        if not self.doc:
+            self.lbl_stat.configure(text="")
             return
-        if not data:
-            messagebox.showerror("错误", "JSON 中没有商品记录")
-            return
-        self.rows = data
-        self.file_path = path
+        self.lbl_stat.configure(text=self.doc.stat_text())
+
+    def _set_document(self, doc):
+        self.doc = doc
         self.current = -1
         self.dirty = False
         self.changed = set()
@@ -724,45 +759,74 @@ class DescriptionEditor(tk.Tk):
         self.var_search.set("")
         self.filter_mode = "desc"
         self._update_filter_buttons()
+        self.match_keys = []
+        self.match_hits = []
+        self.match_vars = {}
+        self.match_keyword = ""
+        self.match_mode_value = "sentence"
 
-        self.lbl_file.configure(text=Path(path).name)
-        with_desc = sum(1 for r in self.rows if self._desc(r).strip())
-        missing_body = sum(1 for r in self.rows if "body_html" not in r)
-        extra = f" · 缺 body_html {missing_body} 条" if missing_body else ""
-        self.lbl_stat.configure(text=f"共 {len(self.rows)} 条 · 有描述 {with_desc} 条{extra}")
+        self.cmb_desc_col["values"] = doc.desc_columns
+        if doc.kind == "csv":
+            self.cmb_desc_col.configure(state="readonly")
+            self.desc_column_var.set(doc.desc_column)
+        else:
+            self.cmb_desc_col.configure(state="disabled")
+            self.desc_column_var.set(doc.desc_column)
+        self.btn_export.configure(text=f"导出 {doc.kind_label}", state="normal")
+        self.lbl_file.configure(text=f"{Path(doc.path).name} · {doc.kind_label}")
+        self._update_stat()
         self.src.configure(state="disabled")
         self.src.delete("1.0", "end")
         self.render_preview("")
         self.render_list()
         self._update_state()
-        self.status_config(text="已载入，选择一条商品开始编辑")
+        self.status_config(text="已载入，选择一行开始编辑")
+        for title, msg, level in doc.open_warnings():
+            if level == "error":
+                messagebox.showerror(title, msg)
+            else:
+                messagebox.showwarning(title, msg)
         if self.visible:
             self.load_row(self.visible[0])
 
-    def export_json(self):
-        if not self.rows:
+    def open_file(self):
+        if self.dirty and not messagebox.askyesno("未保存", "当前有未保存的修改，打开新文件会丢失，确定继续吗？"):
             return
-        if self.dirty:
-            self.save_current()
-        base = Path(self.file_path).name
-        base = re.sub(r"\.json$", "", base, flags=re.I) if base else "description"
-        d = datetime.now()
-        stamp = f"{d:%Y%m%d_%H%M%S}"
-        path = filedialog.asksaveasfilename(
-            title="导出 JSON", defaultextension=".json",
-            filetypes=[("JSON 文件", "*.json")],
-            initialfile=f"{base}_edited_{stamp}.json",
+        path = filedialog.askopenfilename(
+            title="选择商品文件（JSON / CSV）",
+            filetypes=[
+                ("商品描述文件（JSON / CSV）", "*.json *.csv"),
+                ("JSON 文件", "*.json"),
+                ("CSV 文件", "*.csv"),
+                ("所有文件", "*.*"),
+            ],
         )
         if not path:
             return
         try:
-            # 导出前统一规整所有非空 body_html 为紧凑单行 HTML，消除历史遗留的换行/Tab 缩进。
-            for row in self.rows:
-                raw = row.get("body_html")
-                if isinstance(raw, str) and raw.strip():
-                    row["body_html"] = normalize_html(raw)
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(self.rows, f, ensure_ascii=False, indent=2)
+            doc = load_document(path)
+        except DocumentError as e:
+            messagebox.showerror("读取失败", str(e))
+            return
+        self._set_document(doc)
+
+    def export_file(self):
+        if not self.doc or not self.doc.has_desc_column or not self.doc.row_count:
+            return
+        if self.dirty:
+            self.save_current()
+        doc = self.doc
+        path = filedialog.asksaveasfilename(
+            title=f"导出 {doc.kind_label}",
+            defaultextension=doc.export_extension,
+            filetypes=[(doc.export_filetype_label, f"*{doc.export_extension}"), ("所有文件", "*.*")],
+            initialfile=doc.export_name(),
+        )
+        if not path:
+            return
+        try:
+            doc.normalize_for_export()
+            doc.save_export(path)
         except Exception as e:
             messagebox.showerror("导出失败", str(e))
             return

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """功能 9：图片下载（从 CSV 的 Images 列下载图片，并替换为 WordPress 上传路径）。
 
-独立实现，不复用外部 Image Downloader.py 的代码。流程：
+独立实现，不复用外部 图片下载器.py 的代码。流程：
   1. 读取 CSV，校验存在 Images 列
   2. 提取 Images 列中的图片 URL（逗号分隔），去重保序
   3. 多线程并发下载，统一转 JPEG（透明图白底、非 RGB 转 RGB）
