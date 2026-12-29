@@ -16,8 +16,11 @@
 """
 
 import os
+import queue
 import sys
 import tempfile
+import threading
+import time
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -29,7 +32,7 @@ if str(HERE) not in sys.path:
 
 from workbench_ui import (
     BG, SURFACE, INPUT, TEXT, MUTED, FOCUS, SELECTION, SELECTION_FG,
-    RAISED, LINE, apply_workbench_controls, choose_font, MONO_FONTS,
+    RAISED, LINE, DANGER, apply_workbench_controls, choose_font, MONO_FONTS,
 )
 from document import DocumentError, load_document
 from html_renderer import HtmlRenderer, build_browser_html
@@ -40,6 +43,10 @@ from batch_delete import (
 )
 from batch_insert import normalize_block, append_content
 from product_attributes import build_attribute_block, prepend_block
+from translator import (
+    TranslationCancelled, TranslationError, TranslationService,
+    extract_units, model_status,
+)
 
 
 class DescriptionEditor(tk.Tk):
@@ -74,8 +81,22 @@ class DescriptionEditor(tk.Tk):
         self.match_mode_value = "sentence"
         self.match_keyword = ""
         self.desc_column_var = tk.StringVar(value="")
+        # 中文对照（离线翻译）状态
+        self.right_view = "preview"
+        self.trans_service = None
+        self._trans_queue = queue.Queue()
+        self._trans_job = 0
+        self._trans_cancel = None
+        self._trans_running = False
+        self._trans_started = 0.0
+        self._trans_source = ""
+        self._trans_units = []
+        self._trans_ranges = []
+        self._trans_active_tag = None
+        self._trans_poll_id = None
 
         self._build_ui()
+        self._set_right_view("preview", translate=False)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind_all("<Control-s>", lambda e: self.save_current())
         self.bind_all("<Alt-Up>", lambda e: self.move(-1))
@@ -194,14 +215,29 @@ class DescriptionEditor(tk.Tk):
         self.src.bind("<<Modified>>", self._on_source_modified)
         main.add(mid, weight=4)
 
-        # 右：渲染预览
+        # 右：渲染预览 / 中文对照（同一区域切换）
         right = ttk.Frame(main, width=560)
+        self.right = right
         rh = ttk.Frame(right, padding=(0, 0, 0, 6))
         rh.pack(fill="x")
-        ttk.Label(rh, text="渲染预览（近似）", style="Section.TLabel").pack(side="left")
-        ttk.Label(rh, text="精确效果请用浏览器预览", style="Muted.TLabel").pack(side="right")
-        pv_frame = ttk.Frame(right)
-        pv_frame.pack(fill="both", expand=True)
+        self.btn_view_preview = ttk.Button(rh, text="渲染预览",
+                                           command=lambda: self._set_right_view("preview"))
+        self.btn_view_preview.pack(side="left")
+        self.btn_view_trans = ttk.Button(rh, text="中文对照",
+                                         command=lambda: self._set_right_view("trans"))
+        self.btn_view_trans.pack(side="left", padx=(4, 8))
+        self.lbl_right_hint = ttk.Label(rh, text="精确效果请用浏览器预览", style="Muted.TLabel")
+        self.lbl_right_hint.pack(side="right")
+
+        body = ttk.Frame(right)
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+
+        # 预览页
+        pv_frame = ttk.Frame(body)
+        pv_frame.grid(row=0, column=0, sticky="nsew")
+        self.pv_frame = pv_frame
         self.preview = tk.Text(pv_frame, wrap="word", bg="#ffffff", fg="#222222",
                                relief="flat", padx=14, pady=12, font=(self.FONT_UI, 10))
         self.preview.configure(state="disabled")
@@ -209,6 +245,40 @@ class DescriptionEditor(tk.Tk):
         self.preview.configure(yscrollcommand=pvsb.set)
         self.preview.pack(side="left", fill="both", expand=True)
         pvsb.pack(side="right", fill="y")
+
+        # 中文对照页（只读，不写回 HTML）
+        tr_frame = ttk.Frame(body)
+        tr_frame.grid(row=0, column=0, sticky="nsew")
+        self.tr_frame = tr_frame
+        tr_bar = ttk.Frame(tr_frame, padding=(0, 0, 0, 6))
+        tr_bar.pack(fill="x")
+        self.btn_translate = ttk.Button(tr_bar, text="翻译当前描述", style="Primary.TButton",
+                                        command=self.translate_current)
+        self.btn_translate.pack(side="left")
+        self.lbl_transmeta = ttk.Label(tr_bar, text="本地模型 · 离线 · 只读", style="Muted.TLabel")
+        self.lbl_transmeta.pack(side="left", padx=(10, 0))
+        tr_body = ttk.Frame(tr_frame)
+        tr_body.pack(fill="both", expand=True)
+        self.trans = tk.Text(tr_body, wrap="word", bg=INPUT, fg=TEXT,
+                             insertbackground=INPUT, insertwidth=0, cursor="arrow",
+                             relief="flat", padx=10, pady=8, takefocus=0,
+                             font=(self.FONT_UI, 11))
+        tsb = ttk.Scrollbar(tr_body, orient="vertical", command=self.trans.yview)
+        self.trans.configure(yscrollcommand=tsb.set)
+        self.trans.pack(side="left", fill="both", expand=True)
+        tsb.pack(side="right", fill="y")
+        self.trans.tag_configure("hint", foreground=MUTED, font=(self.FONT_UI, 10),
+                                 spacing1=2, spacing3=6, lmargin1=8, lmargin2=8, rmargin=10)
+        self.trans.tag_configure("warn", foreground=DANGER, font=(self.FONT_UI, 10),
+                                 spacing1=2, spacing3=6, lmargin1=8, lmargin2=8, rmargin=10)
+        # 译文渲染时的字体/段距标签会在每次渲染时按渲染器配置重新写入
+        self.trans.tag_configure("active", background=SELECTION)
+        self.trans.tag_raise("active")
+        self.trans.bind("<Key>", self._on_trans_key)
+        self.trans.bind("<<Paste>>", lambda e: "break")
+        self.trans.bind("<<Cut>>", lambda e: "break")
+        self._set_trans_message("选中商品后点击「翻译当前描述」。\n\n"
+                                "译文仅用于对照阅读，不会写回 HTML，也不影响导出。")
         main.add(right, weight=4)
 
         # 底部状态栏
@@ -338,6 +408,9 @@ class DescriptionEditor(tk.Tk):
             self.lbl_current.configure(text=f"当前: {title}")
         self.render_preview(val)
         self._update_state()
+        self._reset_translation_panel()
+        if self.right_view == "trans":
+            self.after(60, self._auto_translate_current)
 
     def _show_non_target_row(self, i):
         """CSV 非 variable / simple 行没有 Description，源码区只读并给出说明。"""
@@ -356,6 +429,7 @@ class DescriptionEditor(tk.Tk):
         self.lbl_srcmeta.configure(text="不可编辑")
         self.lbl_current.configure(text=f"当前: {self._title(i) or self._ident(i)}")
         self.render_preview("")
+        self._reset_translation_panel("当前行不是 variable / simple，描述只读，无需翻译。")
         self._update_state()
 
     def load_row(self, i):
@@ -388,6 +462,9 @@ class DescriptionEditor(tk.Tk):
         text = self.src.get("1.0", "end-1c")
         self.lbl_srcmeta.configure(text=f"显示 {len(text)} 字符 · 写回 {len(normalize_html(text))} 字符")
         self._update_state()
+        if self.right_view == "trans" and self._trans_source and not self._trans_running:
+            self.lbl_transmeta.configure(text="源码已修改 · 点击「重新翻译」更新对照")
+            self.btn_translate.configure(text="重新翻译")
         if self._preview_job:
             self.after_cancel(self._preview_job)
         self._preview_job = self.after(280, lambda: self.render_preview(text))
@@ -452,6 +529,276 @@ class DescriptionEditor(tk.Tk):
         Path(path).write_text(doc, encoding="utf-8")
         webbrowser.open(Path(path).as_uri())
         self.status_config(text=f"已在浏览器打开预览：{path}")
+
+    # ------------------------------------------------------------------
+    # 中文对照（离线翻译，只读，不写回 HTML）
+    # ------------------------------------------------------------------
+    def _set_right_view(self, view, translate=True):
+        self.right_view = view
+        active, inactive = "Primary.TButton", "TButton"
+        if view == "trans":
+            self.tr_frame.tkraise()
+            self.btn_view_trans.configure(style=active)
+            self.btn_view_preview.configure(style=inactive)
+            self.lbl_right_hint.configure(text="按预览格式显示译文 · 点击可定位源码 · 灰色为保留原文")
+            if translate:
+                self.after(40, self._auto_translate_current)
+        else:
+            self.pv_frame.tkraise()
+            self.btn_view_preview.configure(style=active)
+            self.btn_view_trans.configure(style=inactive)
+            self.lbl_right_hint.configure(text="精确效果请用浏览器预览")
+
+    def _auto_translate_current(self):
+        """切到中文对照页或切换商品后，若当前行尚无结果则自动翻译一次。"""
+        if self.right_view != "trans" or self.current < 0 or not self.doc:
+            return
+        if not self.doc.editable(self.current):
+            return
+        source = self.src.get("1.0", "end-1c")
+        if not source.strip():
+            return
+        if self._trans_source == source and self._trans_units:
+            return
+        if self._trans_running:
+            return
+        self.translate_current()
+
+    def _get_translation_service(self):
+        if self.trans_service is None:
+            self.trans_service = TranslationService()
+        return self.trans_service
+
+    def _on_trans_key(self, event):
+        """对照列表只读：拦截输入类按键，保留方向键/翻页/复制。"""
+        if event.keysym in ("BackSpace", "Delete", "Return", "KP_Enter", "Tab", "ISO_Left_Tab"):
+            return "break"
+        if event.state & 0x4:  # Ctrl 组合键（复制、全选等）放行
+            return None
+        if event.char and event.char.isprintable():
+            return "break"
+        return None
+
+    def _clear_trans_unit_tags(self):
+        for tag in list(self.trans.tag_names()):
+            if tag.startswith("unit_"):
+                try:
+                    self.trans.tag_delete(tag)
+                except tk.TclError:
+                    pass
+
+    def _set_trans_message(self, text, warn=False):
+        self.trans.configure(state="normal", cursor="arrow")
+        self.trans.delete("1.0", "end")
+        self._clear_trans_unit_tags()
+        if text:
+            self.trans.insert("1.0", text, "warn" if warn else "hint")
+
+    def _reset_translation_panel(self, message=None):
+        """取消进行中的任务并清空对照区（切换商品 / 文档时调用）。"""
+        if self._trans_cancel is not None:
+            self._trans_cancel.set()
+            self._trans_cancel = None
+        self._trans_job += 1
+        self._trans_running = False
+        self._trans_source = ""
+        self._trans_units = []
+        self._trans_ranges = []
+        self._trans_active_tag = None
+        self.btn_translate.configure(state="normal", text="翻译当前描述")
+        self.lbl_transmeta.configure(text="本地模型 · 离线 · 只读")
+        self._set_trans_message(
+            message or "选中商品后点击「翻译当前描述」。\n\n"
+                       "译文仅用于对照阅读，不会写回 HTML，也不影响导出。")
+
+    def translate_current(self):
+        if self.current < 0 or not self.doc:
+            messagebox.showinfo("中文对照", "请先打开文件并选中一条商品。")
+            return
+        if not self.doc.editable(self.current):
+            self._reset_translation_panel("当前行不是 variable / simple，描述只读，无需翻译。")
+            return
+        source = self.src.get("1.0", "end-1c")
+        if not source.strip():
+            self._reset_translation_panel("当前描述为空。")
+            return
+        ok, msg = model_status()
+        if not ok:
+            self.lbl_transmeta.configure(text="翻译不可用")
+            self.btn_translate.configure(text="重新检查", state="normal")
+            self._set_trans_message(msg, warn=True)
+            return
+        units = extract_units(source)
+        if not units:
+            self._reset_translation_panel("未找到可翻译的文本段落（p / li / 标题 / 表格内容）。")
+            return
+
+        if self._trans_cancel is not None:
+            self._trans_cancel.set()
+        cancel = threading.Event()
+        self._trans_cancel = cancel
+        self._trans_job += 1
+        job = self._trans_job
+        self._trans_source = ""
+        self._trans_units = []
+        self._trans_ranges = []
+        self._trans_active_tag = None
+        self._trans_running = True
+        self._trans_started = time.time()
+        service = self._get_translation_service()
+
+        self.btn_translate.configure(state="disabled", text="翻译中…")
+        self.lbl_transmeta.configure(text=f"正在翻译 {len(units)} 段 · 首次需加载本地模型…")
+        self._set_trans_message(f"正在翻译 {len(units)} 段文本…\n\n"
+                                "本地 CPU 推理，通常 1~5 秒；重复段落与已翻过的商品会直接命中缓存。")
+
+        def worker():
+            try:
+                zh = service.translate_units(units, cancel_event=cancel)
+                if cancel.is_set():
+                    return
+                self._trans_queue.put(("ok", job, source, units, zh,
+                                       time.time() - self._trans_started, dict(service.last_stats)))
+            except TranslationCancelled:
+                return
+            except Exception as e:  # 依赖/模型/推理异常都在面板内提示
+                if not cancel.is_set():
+                    self._trans_queue.put(("err", job, str(e)))
+
+        threading.Thread(target=worker, daemon=True, name="translation-worker").start()
+        self._schedule_trans_poll()
+
+    def _schedule_trans_poll(self):
+        if self._trans_poll_id is None:
+            self._trans_poll_id = self.after(80, self._poll_translation)
+
+    def _poll_translation(self):
+        self._trans_poll_id = None
+        while True:
+            try:
+                item = self._trans_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item[1] != self._trans_job:
+                continue
+            if item[0] == "ok":
+                _kind, job, source, units, zh, elapsed, stats = item
+                self._trans_running = False
+                self._render_translation(source, units, zh, elapsed, stats)
+            else:
+                _kind, job, msg = item
+                self._trans_running = False
+                self.btn_translate.configure(state="normal", text="重新翻译")
+                self.lbl_transmeta.configure(text="翻译失败")
+                self._set_trans_message(msg, warn=True)
+                self.status_config(text="本地翻译失败，请查看右侧提示")
+            return
+        if self._trans_running:
+            elapsed = time.time() - self._trans_started
+            self.lbl_transmeta.configure(text=f"正在翻译… {elapsed:.1f}s")
+            self._schedule_trans_poll()
+
+    def _render_translation(self, source, units, zh, elapsed, stats):
+        """按预览格式渲染译文：保留标题/列表/加粗/表格等结构，并给每个单元绑定点击定位。"""
+        self._trans_source = source
+        self._trans_units = units
+        self._trans_ranges = []
+        self._trans_active_tag = None
+
+        rendered, untranslated = self.renderer.parse_translated(source, units, zh)
+        w = self.trans
+        w.configure(state="normal", cursor="arrow")
+        w.delete("1.0", "end")
+        self._clear_trans_unit_tags()
+        for key, cfg in self.renderer.tag_specs(self.FONT_MONO).items():
+            w.tag_configure(key, **cfg)
+        w.tag_configure("untrans", foreground=MUTED)
+        w.tag_configure("active", background=SELECTION)
+
+        # 记录每个译文单元在渲染结果中的字符区间（用于点击定位与高亮）
+        ranges = {}
+        offset = 0
+        for key, text, uid in rendered:
+            if not text:
+                continue
+            w.insert("end", text, key)
+            if uid is not None:
+                span = ranges.get(uid)
+                if span is None:
+                    ranges[uid] = [offset, offset + len(text)]
+                else:
+                    span[1] = offset + len(text)
+            offset += len(text)
+
+        for uid in sorted(ranges):
+            start, end = ranges[uid]
+            i1 = f"1.0 + {start} chars"
+            i2 = f"1.0 + {end} chars"
+            tag = f"unit_{uid + 1}"
+            unit = units[uid]
+            number = uid + 1
+            w.tag_add(tag, i1, i2)
+            if uid in untranslated:
+                w.tag_add("untrans", i1, i2)
+            w.tag_bind(tag, "<Button-1>",
+                       lambda e, u=unit, t=tag, n=number: self._on_trans_click(u, t, n))
+            w.tag_bind(tag, "<Enter>", lambda e: w.configure(cursor="hand2"))
+            w.tag_bind(tag, "<Leave>", lambda e: w.configure(cursor="arrow"))
+            self._trans_ranges.append((tag, unit, number))
+        w.tag_raise("active")
+        w.yview_moveto(0)
+
+        meta = [f"{len(units)} 段"]
+        if stats.get("glossary_only"):
+            meta.append(f"术语直出 {stats['glossary_only']}")
+        if stats.get("model_segments"):
+            meta.append(f"模型 {stats['model_segments']}")
+        if stats.get("cache_hits"):
+            meta.append(f"缓存命中 {stats['cache_hits']}")
+        if untranslated:
+            meta.append(f"保留原文 {len(untranslated)}")
+        meta.append(f"{elapsed:.2f}s")
+        self.lbl_transmeta.configure(text=" · ".join(meta))
+        self.btn_translate.configure(state="normal", text="重新翻译")
+        self.status_config(text=f"中文对照已更新（{len(units)} 段，{elapsed:.2f}s），点击译文可定位源码")
+
+    def _on_trans_click(self, unit, tag, number):
+        if self.current < 0 or not self.doc or not self.doc.editable(self.current):
+            return "break"
+        source = self.src.get("1.0", "end-1c")
+        span = None
+        if self._trans_source and source == self._trans_source:
+            span = (unit["start"], unit["end"])
+        else:
+            # 源码已改动：按相同段落文本重新定位
+            for u in extract_units(source):
+                if u["text"] == unit["text"]:
+                    span = (u["start"], u["end"])
+                    break
+        if not span:
+            self.status_config(text="源码已修改，未找到对应的英文段落，请点击「重新翻译」后再定位")
+            return "break"
+        start = max(0, min(span[0], len(source)))
+        end = max(0, min(span[1], len(source)))
+        if end <= start:
+            return "break"
+        i1 = f"1.0 + {start} chars"
+        i2 = f"1.0 + {end} chars"
+        self.src.tag_remove("sel", "1.0", "end")
+        self.src.tag_add("sel", i1, i2)
+        self.src.mark_set("insert", i2)
+        self.src.see(i2)
+        self.src.see(i1)
+        self.src.focus_set()
+
+        self.trans.tag_remove("active", "1.0", "end")
+        ranges = self.trans.tag_ranges(tag)
+        if ranges:
+            self.trans.tag_add("active", ranges[0], ranges[-1])
+            self.trans.see(ranges[0])
+        self._trans_active_tag = tag
+        self.status_config(text=f"已定位第 {number} 段（{unit['kind']}）：已选中源码 {end - start} 个字符")
+        return "break"
 
     # ------------------------------------------------------------------
     # 检查相同描述 + 批量删除
@@ -737,6 +1084,7 @@ class DescriptionEditor(tk.Tk):
         self.current = -1
         self.dirty = False
         self.changed = set()
+        self._reset_translation_panel()
         self.render_list()
         self._show_editor_content("")
         self.src.configure(state="disabled")
@@ -764,6 +1112,7 @@ class DescriptionEditor(tk.Tk):
         self.match_vars = {}
         self.match_keyword = ""
         self.match_mode_value = "sentence"
+        self._reset_translation_panel()
 
         self.cmb_desc_col["values"] = doc.desc_columns
         if doc.kind == "csv":
@@ -836,6 +1185,14 @@ class DescriptionEditor(tk.Tk):
     def _on_close(self):
         if self.dirty and not messagebox.askyesno("未保存", "有未保存的修改，确定退出吗？"):
             return
+        if self._trans_cancel is not None:
+            self._trans_cancel.set()
+        if self._trans_poll_id is not None:
+            try:
+                self.after_cancel(self._trans_poll_id)
+            except tk.TclError:
+                pass
+            self._trans_poll_id = None
         self.destroy()
 
 

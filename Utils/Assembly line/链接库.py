@@ -65,7 +65,8 @@ STATUS_NEW = "未使用"
 STATUS_PRESETS = [
     "已送审",
     "审核未通过",
-    "通过",
+    "通过，已采集",
+    "通过，未采集",
     "404",
     "量少",
     "logo",
@@ -85,6 +86,8 @@ STATUS_ROLE = {
     "已送审": "progress",
     "待定": "progress",
     "通过": "good",
+    "通过，已采集": "good",
+    "通过，未采集": "good",
     "可使用": "good",
     "量少": "warn",
     "logo": "warn",

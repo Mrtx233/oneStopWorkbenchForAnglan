@@ -8,3 +8,9 @@ __pycache__/
 # 描述编辑器打包产物
 Utils/Description Design/build/
 Utils/Description Design/dist/
+Json Crawler system V2/user_settings.json
+Utils/Product Overview/preview_settings.json
+
+# 描述编辑器离线翻译模型（约 81MB，另行获取）与运行时翻译缓存
+Utils/Description Design/models/
+Utils/Description Design/translation_cache.json

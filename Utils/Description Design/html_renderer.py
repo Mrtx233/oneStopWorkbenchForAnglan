@@ -67,7 +67,10 @@ class _TableBuilder(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.rows = []
+        self.row_units = []      # 与 rows 对齐：每行对应的译文单元下标（无则 None）
+        self.next_unit = None    # 由 HtmlRenderer 在 <tr> 前设置
         self._row = None
+        self._row_unit = None
         self._cell = None
 
     def handle_starttag(self, tag, attrs):
@@ -75,6 +78,8 @@ class _TableBuilder(HTMLParser):
         tag = tag.lower()
         if tag == "tr":
             self._row = []
+            self._row_unit = self.next_unit
+            self.next_unit = None
         elif tag in ("td", "th"):
             try:
                 span = max(1, int(attrs.get("colspan", "1")))
@@ -110,10 +115,11 @@ class _TableBuilder(HTMLParser):
         elif tag == "tr" and self._row is not None:
             if self._row:
                 self.rows.append(self._row)
+                self.row_units.append(self._row_unit)
             self._row = None
 
     def render(self, max_col_width=26, max_cols=10):
-        """生成 [(tag_key, line), ...]；用等宽字体 tag 呈现框线表格。"""
+        """生成 [(tag_key, line, row_unit), ...]；用等宽字体 tag 呈现框线表格。"""
         if not self.rows:
             return []
         # 逻辑列数（按 colspan 展开），限制上限防止超宽
@@ -142,7 +148,7 @@ class _TableBuilder(HTMLParser):
         def sep():
             return "├" + "┼".join("─" * (w + 2) for w in widths) + "┤"
 
-        out = [("mono", border("┌", "┬", "┐") + "\n")]
+        out = [("mono", border("┌", "┬", "┐") + "\n", None)]
         for ri, row in enumerate(self.rows):
             key = "monob" if any(c["header"] for c in row) else "mono"
             cells, ci = [], 0
@@ -159,10 +165,11 @@ class _TableBuilder(HTMLParser):
             while ci < ncol:
                 cells.append(" " + _pad_display("", widths[ci]) + " │")
                 ci += 1
-            out.append((key, "│" + "".join(cells) + "\n"))
+            unit = self.row_units[ri] if ri < len(self.row_units) else None
+            out.append((key, "│" + "".join(cells) + "\n", unit))
             if ri == 0 and len(self.rows) > 1:
-                out.append(("mono", sep() + "\n"))
-        out.append(("mono", border("└", "┴", "┘") + "\n"))
+                out.append(("mono", sep() + "\n", None))
+        out.append(("mono", border("└", "┴", "┘") + "\n", None))
         return out
 
 
@@ -175,6 +182,17 @@ class HtmlRenderer(HTMLParser):
         self._stack = []
         self._style = {"size": 10, "bold": False, "italic": False, "indent": 0}
         self._table = None
+        # 译文渲染（parse_translated）使用的状态
+        self._unit_mode = False
+        self._units = []
+        self._translations = []
+        self._emitted = set()
+        self.untranslated_units = set()
+        self._source = ""
+        self._line_offsets = [0]
+        self._row_cells = None
+        self._cell_cursor = 0
+        self._cell_emitted = False
 
     # -- 公开接口 -----------------------------------------------------
     def parse(self, html):
@@ -182,13 +200,62 @@ class HtmlRenderer(HTMLParser):
         self._stack = []
         self._style = {"size": 10, "bold": False, "italic": False, "indent": 0}
         self._table = None
+        self._unit_mode = False
+        self._units = []
+        self._translations = []
+        self._emitted = set()
+        self.untranslated_units = set()
+        self._source = ""
+        self._row_cells = None
+        self._cell_cursor = 0
+        self._cell_emitted = False
         if html:
             try:
+                self.reset()  # 复用解析器时重置行列位置，否则 getpos 偏移会错位
                 self.feed(html)
                 self.close()
             except Exception:
                 pass
-        return self._parts
+        return [(key, text) for key, text, _unit in self._parts]
+
+    def parse_translated(self, html, units, translations):
+        """按源 HTML 结构渲染译文：文本单元用对应译文替换，其余标签/样式照常处理。
+
+        返回 (parts, untranslated)：
+        - parts 为 [(tag_key, text, unit_index_or_None), ...]，顺序与渲染结果一致；
+        - untranslated 为回退显示原文（未翻译/保留原文）的单元下标集合。
+        """
+        self._parts = []
+        self._stack = []
+        self._style = {"size": 10, "bold": False, "italic": False, "indent": 0}
+        self._table = None
+        self._unit_mode = True
+        self._units = list(units or [])
+        self._translations = list(translations or [])
+        self._emitted = set()
+        self.untranslated_units = set()
+        self._source = html or ""
+        self._line_offsets = [0]
+        for i, ch in enumerate(self._source):
+            if ch == "\n":
+                self._line_offsets.append(i + 1)
+        self._row_cells = None
+        self._cell_cursor = 0
+        self._cell_emitted = False
+        if self._source:
+            try:
+                self.reset()  # 重置解析行列位置，保证 getpos 对应本次源码偏移
+                self.feed(self._source)
+                self.close()
+            except Exception:
+                pass
+        parts = list(self._parts)
+        untranslated = set(self.untranslated_units)
+        # 退出译文模式，避免影响后续预览渲染
+        self._unit_mode = False
+        self._units = []
+        self._translations = []
+        return parts, untranslated
 
     def tag_specs(self, mono_font="Courier New"):
         """返回所有可能用到的 Text tag 配置（字体、缩进、段距）。"""
@@ -231,20 +298,54 @@ class HtmlRenderer(HTMLParser):
         s = self._style
         return self._key(s["size"], s["bold"], s["italic"], s["indent"])
 
+    # -- 译文模式：源码偏移与单元定位 ---------------------------------
+    def _offset(self):
+        """当前解析位置在源 HTML 中的字符下标（与 translator.extract_units 一致）。"""
+        line, col = self.getpos()
+        if line - 1 < len(self._line_offsets):
+            return min(len(self._source), self._line_offsets[line - 1] + col)
+        return len(self._source)
+
+    def _unit_at(self, pos):
+        """返回覆盖 pos 的单元下标；嵌套时取最内层（起始位置最大者）。"""
+        best = None
+        for idx, unit in enumerate(self._units):
+            if unit["start"] <= pos < unit["end"]:
+                if best is None or unit["start"] >= self._units[best]["start"]:
+                    best = idx
+        return best
+
+    def _row_cell_translations(self, uid):
+        """表格行单元的译文按单元格拆开；数量不一致时返回 None（保留原文）。"""
+        if uid is None or not (0 <= uid < len(self._units)):
+            return None
+        unit = self._units[uid]
+        if unit.get("kind") != "表格行":
+            return None
+        zh = self._translations[uid] if uid < len(self._translations) else ""
+        if not zh or zh == unit.get("text"):
+            return None
+        orig_cells = unit.get("text", "").split(" ｜ ")
+        cells = zh.split(" ｜ ")
+        if len(cells) != len(orig_cells):
+            self.untranslated_units.add(uid)
+            return None
+        return cells
+
     # -- 文本收集 -----------------------------------------------------
-    def _emit(self, text, key=None):
+    def _emit(self, text, key=None, unit=None):
         if not text:
             return
-        self._parts.append((key or self._key_current(), text))
+        self._parts.append((key or self._key_current(), text, unit))
 
     def _newline(self, level=1):
         """规范化结尾换行，避免多余空行。"""
         while self._parts and self._parts[-1][1] == "\n":
             self._parts.pop()
         if level >= 1:
-            self._parts.append((self._key_current(), "\n"))
+            self._parts.append((self._key_current(), "\n", None))
         if level >= 2:
-            self._parts.append((self._key_current(), "\n"))
+            self._parts.append((self._key_current(), "\n", None))
 
     # -- HTMLParser 回调 ---------------------------------------------
     def handle_starttag(self, tag, attrs):
@@ -256,6 +357,15 @@ class HtmlRenderer(HTMLParser):
                 self._table = _TableBuilder()
             return
         if self._table is not None:
+            if self._unit_mode:
+                if tag == "tr":
+                    uid = self._unit_at(self._offset())
+                    self._table.next_unit = uid
+                    self._row_cells = self._row_cell_translations(uid)
+                    self._cell_cursor = 0
+                    self._cell_emitted = False
+                elif tag in ("td", "th"):
+                    self._cell_emitted = False
             self._table.handle_starttag(tag, attrs)
             return
         if tag == "br":
@@ -301,13 +411,20 @@ class HtmlRenderer(HTMLParser):
         tag = tag.lower()
         if tag == "table":
             if self._table is not None:
-                for key, line in self._table.render():
-                    self._parts.append((key, line))
+                for key, line, unit in self._table.render():
+                    self._parts.append((key, line, unit))
                 self._table = None
                 self._newline(1)
+            self._row_cells = None
+            self._cell_cursor = 0
+            self._cell_emitted = False
             return
         if self._table is not None:
             self._table.handle_endtag(tag)
+            if self._unit_mode and tag == "tr":
+                self._row_cells = None
+                self._cell_cursor = 0
+                self._cell_emitted = False
             return
         if tag in ("br", "hr", "img", "meta", "input", "col", "colgroup"):
             return
@@ -325,10 +442,32 @@ class HtmlRenderer(HTMLParser):
 
     def handle_data(self, data):
         if self._table is not None:
+            if self._unit_mode and self._row_cells is not None and data and data.strip():
+                if not self._cell_emitted:
+                    zh = (self._row_cells[self._cell_cursor]
+                          if self._cell_cursor < len(self._row_cells) else "")
+                    self._table.handle_data(zh if zh else data)
+                    self._cell_cursor += 1
+                    self._cell_emitted = True
+                return
             self._table.handle_data(data)
             return
         if not data:
             return
+        if self._unit_mode:
+            uid = self._unit_at(self._offset())
+            if uid is not None:
+                if uid in self._emitted:
+                    return
+                self._emitted.add(uid)
+                unit = self._units[uid]
+                zh = self._translations[uid] if uid < len(self._translations) else ""
+                if zh and zh != unit.get("text"):
+                    self._emit(zh, unit=uid)
+                else:
+                    self._emit(unit.get("text", ""), unit=uid)
+                    self.untranslated_units.add(uid)
+                return
         text = re.sub(r"[\t\r\n]+", " ", data)
         text = re.sub(r" {2,}", " ", text)
         if text:

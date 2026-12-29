@@ -4,8 +4,10 @@
 读取一份 WooCommerce 商品 CSV，自动关联同目录下的 `-images` 图片文件夹，
 提供缩略图列表、大图预览、颜色/尺码价格矩阵与描述要点的快速浏览；
 支持在界面中删除图片（细节图仅改主体行，颜色主图同时改主体行与对应变体行），
-写回前校验外部改动并保留单份 `.bak` 备份；CSV 写回成功且不再被其他记录引用时，
-同步删除对应的本地图片文件。
+也支持修改商品名称（主体行与全部变体行同步改名，变体行保留属性后缀）；
+删除和改名都先暂存在内存中，不立即写盘；手动点击「导出」后才先备份原 CSV 为单份
+`.bak` 再写回原 CSV，删除图片时还在成功后同步删除不再被引用的本地图片文件。
+暂存期间可点击「放弃修改」恢复，关闭窗口或切换 CSV 时会提示未导出修改。
 """
 
 import json
@@ -28,8 +30,10 @@ from workbench_ui import (  # noqa: E402
     SOFT, SURFACE, TEXT, apply_workbench_controls,
 )
 from product_data import (  # noqa: E402
-    CsvReadError, ImageDeleteError, apply_image_delete, backup_path_for,
-    build_products, delete_local_image, find_images_dir, plan_image_delete, read_wp_csv,
+    CsvReadError, CsvTable, ImageDeleteError, NameEditError, apply_name_plan_to_table,
+    apply_plan_to_table, backup_path_for, build_products, delete_local_image,
+    export_csv_with_backup, file_still_referenced_in_table, find_images_dir,
+    plan_table_delete, plan_table_rename, read_csv_table, read_wp_csv, table_to_dict_rows,
 )
 
 SETTINGS_PATH = TOOL_DIR / "preview_settings.json"
@@ -137,16 +141,40 @@ class ImageStore:
         self.dir = None
         self._thumbs = {}
         self._originals = OrderedDict()
+        self._sizes = {}
 
     def set_dir(self, directory):
         self.dir = Path(directory) if directory else None
         self._thumbs.clear()
         self._originals.clear()
+        self._sizes.clear()
 
     def path_for(self, name):
         if not self.dir or not name:
             return None
         return self.dir / name
+
+    def size(self, name):
+        """原始图片像素尺寸（自动考虑 EXIF 旋转），读取失败返回 None。"""
+        if name in self._sizes:
+            return self._sizes[name]
+        result = None
+        path = self.path_for(name)
+        if path is not None and path.is_file():
+            try:
+                with Image.open(path) as image:
+                    width, height = image.size
+                    try:
+                        orientation = image.getexif().get(274)
+                    except Exception:
+                        orientation = None
+                    if orientation in (5, 6, 7, 8):
+                        width, height = height, width
+                    result = (width, height)
+            except Exception:
+                result = None
+        self._sizes[name] = result
+        return result
 
     def _open(self, name):
         path = self.path_for(name)
@@ -221,7 +249,12 @@ class PreviewApp:
         self.filtered = []
         self.csv_path = None
         self._csv_stat = None
-        self._backed_up_csvs = set()
+        self._table = None
+        self._pending_deletes = []
+        # sku -> 新名称；同时 _name_baseline 记录首次暂存前的原名称，用于判断是否改回原名
+        self._pending_names = {}
+        self._name_baseline = {}
+        self._summary_text = ""
         self.images_dir = None
 
         self.selected_idx = 0
@@ -251,10 +284,19 @@ class PreviewApp:
         self._title_raw = ""
         self._meta_raw = ""
         self._header_job = None
+        self._detail_title_label = None
+        self._detail_title_row = None
+        self._detail_title_btn = None
+        self._detail_title_raw = ""
+        self._chip_host = None
+        self._chip_product = None
+        self._wrap_labels = []
+        self._detail_reflow_job = None
 
         self.font_name = tkfont.Font(root=root, font=FONT_BODY)
         self.font_sub = tkfont.Font(root=root, font=FONT_CAPTION)
         self.font_section = tkfont.Font(root=root, font=FONT_SECTION)
+        self.font_product = tkfont.Font(root=root, font=FONT_PRODUCT)
         self.font_label = tkfont.Font(root=root, font=FONT_LABEL)
         self.font_money = tkfont.Font(root=root, family=FONT, size=10, weight="bold")
         self.font_strike = tkfont.Font(root=root, family=FONT, size=10, overstrike=True)
@@ -263,6 +305,7 @@ class PreviewApp:
 
         self._build_ui()
         self._bind_keys()
+        self._update_pending_ui()
 
         settings = self._load_settings()
         self.root.geometry(settings.get("geometry") or DEFAULT_GEOMETRY)
@@ -296,8 +339,47 @@ class PreviewApp:
             pass
 
     def _on_close(self):
+        if not self._confirm_discard_pending("退出程序"):
+            return
         self._save_settings()
         self.root.destroy()
+
+    def _pending_count(self):
+        return len(self._pending_deletes) + len(self._pending_names)
+
+    def _pending_desc(self):
+        parts = []
+        if self._pending_deletes:
+            parts.append(f"{len(self._pending_deletes)} 项删除")
+        if self._pending_names:
+            parts.append(f"{len(self._pending_names)} 款改名")
+        return "、".join(parts)
+
+    def _pending_suffix(self):
+        parts = []
+        if self._pending_deletes:
+            parts.append(f"{len(self._pending_deletes)} 项删除")
+        if self._pending_names:
+            parts.append(f"{len(self._pending_names)} 款改名")
+        if not parts:
+            return ""
+        return " · 待导出 " + " + ".join(parts)
+
+    def _confirm_discard_pending(self, action):
+        if not self._pending_count():
+            return True
+        return messagebox.askyesno(
+            "有未导出的修改",
+            f"当前有 {self._pending_desc()}尚未导出，{action}将放弃这些暂存修改。\n\n确定继续吗？",
+            icon="warning", default="no", parent=self.root)
+
+    def _update_pending_ui(self):
+        has_pending = bool(self._pending_count())
+        for btn in (getattr(self, "btn_export", None), getattr(self, "btn_discard", None)):
+            if btn is not None:
+                btn.state(["!disabled"] if has_pending else ["disabled"])
+        if self._summary_text:
+            self.subtitle.configure(text=self._summary_text + self._pending_suffix())
 
     # ========================================================
     # UI construction
@@ -330,6 +412,10 @@ class PreviewApp:
         actions = tk.Frame(header, bg=C["card"])
         actions.grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 24))
         self._button(actions, "图片目录", self.choose_images_dir).pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_discard = self._button(actions, "放弃修改", self.discard_pending_changes)
+        self.btn_discard.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_export = self._button(actions, "导出", self.export_changes, kind="primary")
+        self.btn_export.pack(side=tk.LEFT, padx=(0, 8))
         self._button(actions, "打开 CSV", self.choose_csv, kind="primary").pack(side=tk.LEFT)
 
         tk.Frame(shell, bg=C["line"], height=1).grid(row=1, column=0, sticky="ew")
@@ -367,7 +453,7 @@ class PreviewApp:
         status.grid(row=4, column=0, sticky="ew", padx=24, pady=12)
         self.statusbar = tk.Label(status, text="就绪", bg=C["card"], fg=C["muted"], font=FONT_CAPTION)
         self.statusbar.pack(side=tk.LEFT)
-        tk.Label(status, text="↑↓ 切换商品 · ←→ 切换图片", bg=C["card"], fg=C["muted"],
+        tk.Label(status, text="↑↓ 切换商品 · ←→ 切换图片 · F2 改名", bg=C["card"], fg=C["muted"],
                  font=FONT_CAPTION).pack(side=tk.RIGHT)
 
     # --------------------------------------------------------
@@ -795,6 +881,9 @@ class PreviewApp:
                                fill=C["muted"], font=FONT_BODY)
         else:
             canvas.create_image(width // 2, height // 2, image=self._preview_photo, anchor="center")
+            dims = self.store.size(entry.file)
+            if dims:
+                self._draw_preview_size(dims)
         self._draw_preview_badge(entry)
 
     def _draw_preview_badge(self, entry):
@@ -813,6 +902,21 @@ class PreviewApp:
         canvas.create_rectangle(x0, y0, x1, y0 + height, fill=C["card"], outline=border, width=1)
         canvas.create_text(x0 + pad_x, y0 + height / 2, text=text, anchor="w", fill=color,
                            font=self.font_label)
+
+    def _draw_preview_size(self, dims):
+        """大图右下角显示当前图片原始像素尺寸。"""
+        canvas = self.preview_canvas
+        text = f"{dims[0]} × {dims[1]}"
+        pad_x, height = 10, 24
+        box_w = self.font_sub.measure(text) + pad_x * 2
+        x1 = canvas.winfo_width() - 12
+        y1 = canvas.winfo_height() - 12
+        x0, y0 = x1 - box_w, y1 - height
+        if x0 < 8 or y0 < 8:
+            return
+        canvas.create_rectangle(x0, y0, x1, y1, fill=C["card"], outline=C["line"], width=1)
+        canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=text, fill=C["sub"],
+                           font=self.font_sub)
 
     def _request_preview(self):
         if self._preview_job is not None:
@@ -842,10 +946,29 @@ class PreviewApp:
             "<Configure>",
             lambda e: self.detail_canvas.configure(scrollregion=self.detail_canvas.bbox("all")))
         self.detail_canvas.bind(
-            "<Configure>",
-            lambda e: self.detail_canvas.itemconfigure(self._detail_window, width=e.width))
+            "<Configure>", self._on_detail_canvas_configure)
         self.detail_canvas.bind("<Enter>", lambda e: self.detail_canvas.bind_all("<MouseWheel>", self._on_detail_wheel))
         self.detail_canvas.bind("<Leave>", lambda e: self.detail_canvas.unbind_all("<MouseWheel>"))
+
+    def _on_detail_canvas_configure(self, event):
+        self.detail_canvas.itemconfigure(self._detail_window, width=event.width)
+        if self._detail_reflow_job is not None:
+            self.root.after_cancel(self._detail_reflow_job)
+        self._detail_reflow_job = self.root.after(50, self._apply_detail_width)
+
+    def _apply_detail_width(self):
+        self._detail_reflow_job = None
+        width = self.detail_canvas.winfo_width()
+        if width < 80:
+            return
+        wrap = max(180, width - 40)
+        for label, extra in list(self._wrap_labels):
+            try:
+                if label.winfo_exists():
+                    label.configure(wraplength=max(120, wrap - extra))
+            except tk.TclError:
+                pass
+        self._layout_color_chips(width)
 
     def _on_detail_wheel(self, event):
         if event.delta:
@@ -867,6 +990,12 @@ class PreviewApp:
         self._chip_labels = {}
         self._chip_bound = {}
         self._detail_canvas_matrix = None
+        self._detail_title_label = None
+        self._detail_title_row = None
+        self._detail_title_btn = None
+        self._detail_title_raw = ""
+        self._chip_host = None
+        self._chip_product = None
 
         if product is None:
             tk.Label(inner, text="选择左侧商品查看详情", bg=C["card"], fg=C["muted"],
@@ -874,10 +1003,26 @@ class PreviewApp:
             self.detail_canvas.yview_moveto(0)
             return
 
-        wrap = 296
+        canvas_w = self.detail_canvas.winfo_width()
+        if canvas_w < 80:
+            canvas_w = 368
+        wrap = max(180, canvas_w - 40)
+        self._wrap_labels = []
 
-        tk.Label(inner, text=product.name, bg=C["card"], fg=C["text"], font=FONT_PRODUCT,
-                 wraplength=wrap, justify=tk.LEFT, anchor="w").pack(fill=tk.X, padx=18, pady=(14, 6))
+        # 商品名称固定单行显示，超长时省略号截断，随面板宽度自适应
+        title_row = tk.Frame(inner, bg=C["card"])
+        title_row.pack(fill=tk.X, padx=18, pady=(14, 6))
+        title_label = tk.Label(title_row, text=product.name, bg=C["card"], fg=C["text"],
+                               font=FONT_PRODUCT, anchor="w", justify=tk.LEFT)
+        title_label.pack(side=tk.LEFT, fill=tk.X, expand=True, anchor="w")
+        rename_btn = self._button(title_row, "改名", self.edit_product_name, padx=9, pady=2)
+        rename_btn.pack(side=tk.RIGHT, anchor="n")
+        self._detail_title_label = title_label
+        self._detail_title_row = title_row
+        self._detail_title_btn = rename_btn
+        self._detail_title_raw = product.name
+        title_row.bind("<Configure>", self._fit_detail_title)
+        self.root.after_idle(self._fit_detail_title)
 
         meta_row = tk.Frame(inner, bg=C["card"])
         meta_row.pack(fill=tk.X, padx=18)
@@ -890,8 +1035,10 @@ class PreviewApp:
         info = f"{product.variation_count} 个变体 · 库存 {product.stock or '-'}"
         if product.categories:
             info = f"{' / '.join(product.categories)} · " + info
-        tk.Label(inner, text=info, bg=C["card"], fg=C["muted"], font=FONT_CAPTION,
-                 wraplength=wrap, justify=tk.LEFT, anchor="w").pack(fill=tk.X, padx=18, pady=(4, 0))
+        info_label = tk.Label(inner, text=info, bg=C["card"], fg=C["muted"], font=FONT_CAPTION,
+                              wraplength=wrap, justify=tk.LEFT, anchor="w")
+        info_label.pack(fill=tk.X, padx=18, pady=(4, 0))
+        self._wrap_labels.append((info_label, 0))
 
         if product.colors:
             bound_colors = sum(1 for color in product.colors if product.color_images.get(color))
@@ -900,10 +1047,6 @@ class PreviewApp:
                 meta += f" · {bound_colors} 色有图"
             self._section("颜色", meta)
             self._build_color_chips(product)
-
-        if product.gallery:
-            self._section("图片归属", f"{len(product.gallery)} 张")
-            self._build_image_binding(product)
 
         self._section("价格", fmt_range(product.price_min, product.price_max))
         if product.sizes and product.matrix:
@@ -916,51 +1059,69 @@ class PreviewApp:
             self._section("描述")
             for item in product.description:
                 if item.endswith((":", "：")):
-                    tk.Label(inner, text=item, bg=C["card"], fg=C["text"], font=FONT_LABEL,
-                             wraplength=wrap, justify=tk.LEFT, anchor="w").pack(
-                        fill=tk.X, padx=18, pady=(10, 0))
+                    label = tk.Label(inner, text=item, bg=C["card"], fg=C["text"], font=FONT_LABEL,
+                                     wraplength=wrap, justify=tk.LEFT, anchor="w")
+                    label.pack(fill=tk.X, padx=18, pady=(10, 0))
                 else:
-                    tk.Label(inner, text="• " + item, bg=C["card"], fg=C["sub"], font=FONT_SMALL,
-                             wraplength=wrap, justify=tk.LEFT, anchor="w").pack(
-                        fill=tk.X, padx=18, pady=(4, 0))
+                    label = tk.Label(inner, text="• " + item, bg=C["card"], fg=C["sub"], font=FONT_SMALL,
+                                     wraplength=wrap, justify=tk.LEFT, anchor="w")
+                    label.pack(fill=tk.X, padx=18, pady=(4, 0))
+                self._wrap_labels.append((label, 0))
 
         tk.Frame(inner, bg=C["card"], height=16).pack()
         self.detail_canvas.yview_moveto(0)
         self._sync_chip_states()
 
-    def _build_image_binding(self, product):
-        host = tk.Frame(self.detail_inner, bg=C["card"])
-        host.pack(fill=tk.X, padx=18, pady=(8, 0))
-        color_entries = product.color_gallery
-        detail_entries = product.detail_gallery
-        rows = [
-            ("●", C["primary"], "颜色主图", len(color_entries), "已绑定颜色选项", C["sub"]),
-            ("○", C["muted"], "细节图", len(detail_entries), "未绑定颜色选项", C["muted"]),
-        ]
-        for symbol, symbol_color, title, count, note, title_color in rows:
-            row = tk.Frame(host, bg=C["card"])
-            row.pack(fill=tk.X, pady=(0, 4))
-            tk.Label(row, text=symbol, bg=C["card"], fg=symbol_color,
-                     font=FONT_SMALL).pack(side=tk.LEFT)
-            tk.Label(row, text=f"{title} {count} 张", bg=C["card"], fg=title_color,
-                     font=FONT_SMALL).pack(side=tk.LEFT, padx=(2, 0))
-            tk.Label(row, text=note, bg=C["card"], fg=C["muted"],
-                     font=FONT_CAPTION).pack(side=tk.LEFT, padx=(8, 0))
-        missing = [color for color in product.colors if not product.color_images.get(color)]
-        if missing:
-            tk.Label(host, text="未绑定图片的颜色：" + "、".join(missing), bg=C["card"],
-                     fg=C["muted"], font=FONT_CAPTION, wraplength=296, justify=tk.LEFT,
-                     anchor="w").pack(fill=tk.X, pady=(2, 0))
+    def _fit_detail_title(self, event=None):
+        """把商品名称限制为单行：按可用宽度截断加省略号。"""
+        label = self._detail_title_label
+        row = self._detail_title_row
+        if label is None or row is None:
+            return
+        try:
+            if not label.winfo_exists() or not row.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        width = row.winfo_width()
+        if width < 40:
+            return
+        btn = self._detail_title_btn
+        btn_width = btn.winfo_reqwidth() if btn is not None else 0
+        available = max(60, width - btn_width - 12)
+        label.configure(text=ellipsize(self._detail_title_raw, self.font_product, available))
 
     def _build_color_chips(self, product):
         host = tk.Frame(self.detail_inner, bg=C["card"])
         host.pack(fill=tk.X, padx=18, pady=(8, 0))
-        max_width = 296
+        self._chip_host = host
+        self._chip_product = product
+        width = self.detail_canvas.winfo_width()
+        if width < 80:
+            width = 368
+        self._layout_color_chips(width)
+
+    def _layout_color_chips(self, width):
+        """按右栏实际宽度排列颜色 chips，随窗口缩放重新换行。"""
+        host = self._chip_host
+        product = self._chip_product
+        if host is None or product is None:
+            return
+        try:
+            if not host.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        avail = max(120, width - 36)
+        for child in host.winfo_children():
+            child.destroy()
+        self._chip_labels = {}
+        self._chip_bound = {}
         rows = []
         row, used = [], 0
         for color in product.colors:
             chip_w = self.font_sub.measure(color) + 22
-            if row and used + chip_w + 6 > max_width:
+            if row and used + chip_w + 6 > avail:
                 rows.append(row)
                 row, used = [], 0
             row.append((color, chip_w))
@@ -982,6 +1143,12 @@ class PreviewApp:
                 label.bind("<Button-1>", lambda e, c=color: self.select_color(c))
                 self._chip_labels[color] = label
                 self._chip_bound[color] = has_image
+        missing = [color for color in product.colors if not product.color_images.get(color)]
+        if missing:
+            tk.Label(host, text="未绑定图片的颜色：" + "、".join(missing), bg=C["card"],
+                     fg=C["muted"], font=FONT_CAPTION, wraplength=avail, justify=tk.LEFT,
+                     anchor="w").pack(fill=tk.X, pady=(2, 0))
+        self._sync_chip_states()
 
     def _sync_chip_states(self):
         active = self._active_color()
@@ -1196,6 +1363,12 @@ class PreviewApp:
             self.set_gallery(self.gallery_idx + step)
         return "break"
 
+    def _key_rename(self):
+        if self._typing():
+            return "break"
+        self.edit_product_name()
+        return "break"
+
     def _typing(self):
         widget = self.root.focus_get()
         return isinstance(widget, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text))
@@ -1205,6 +1378,7 @@ class PreviewApp:
         self.root.bind("<Down>", lambda e: self._key_product(1))
         self.root.bind("<Left>", lambda e: self._key_gallery(-1))
         self.root.bind("<Right>", lambda e: self._key_gallery(1))
+        self.root.bind("<F2>", lambda e: self._key_rename())
 
     # ========================================================
     # Search / filter
@@ -1263,6 +1437,9 @@ class PreviewApp:
     # ========================================================
 
     def choose_csv(self):
+        if not self._confirm_discard_pending("打开其他 CSV"):
+            self.set_status("已取消打开其他 CSV")
+            return
         if self.csv_path:
             initial = self.csv_path.parent
         else:
@@ -1303,9 +1480,20 @@ class PreviewApp:
             self.set_status(f"图片目录：{self.images_dir}")
 
     def load_csv(self, path, quiet=False):
+        table = None
         try:
-            rows = read_wp_csv(path)
-        except (OSError, CsvReadError) as exc:
+            table = read_csv_table(path)
+            rows = table_to_dict_rows(table)
+        except (ImageDeleteError, UnicodeDecodeError):
+            table = None
+            try:
+                rows = read_wp_csv(path)
+            except (OSError, CsvReadError) as exc:
+                if not quiet:
+                    messagebox.showerror("无法打开 CSV", str(exc), parent=self.root)
+                self.set_status(f"打开失败：{exc}")
+                return False
+        except OSError as exc:
             if not quiet:
                 messagebox.showerror("无法打开 CSV", str(exc), parent=self.root)
             self.set_status(f"打开失败：{exc}")
@@ -1319,6 +1507,10 @@ class PreviewApp:
             return False
 
         self.products = products
+        self._table = table
+        self._pending_deletes = []
+        self._pending_names = {}
+        self._name_baseline = {}
         self.csv_path = Path(path)
         try:
             stat = self.csv_path.stat()
@@ -1337,6 +1529,7 @@ class PreviewApp:
 
         self._update_summary()
         self._apply_filters()
+        self._update_pending_ui()
         return True
 
     def _update_summary(self):
@@ -1350,9 +1543,11 @@ class PreviewApp:
                       if self.images_dir and (self.images_dir / file).is_file())
         image_text = f"{matched}/{len(files)} 图匹配" if files else "无图片引用"
         dir_text = self.images_dir.name if self.images_dir else "未找到图片目录"
-        self.subtitle.configure(
-            text=f"{self.csv_path.name} · {len(self.products)} 款 · {total_variants} 变体 · "
-                 f"{image_text} · {dir_text}")
+        self._summary_text = (
+            f"{self.csv_path.name} · {len(self.products)} 款 · {total_variants} 变体 · "
+            f"{image_text} · {dir_text}")
+        self.subtitle.configure(text=self._summary_text)
+        self._update_pending_ui()
         message = (f"已加载 {len(self.products)} 款商品 · {total_variants} 个变体 · "
                    f"颜色图 {len(color_files)} / 细节图 {len(detail_files)} · "
                    f"图片 {matched}/{len(files)}")
@@ -1406,16 +1601,23 @@ class PreviewApp:
                 parent=self.root)
             self.set_status("CSV 已被外部修改，未执行删除")
             return
+        if self._table is None:
+            messagebox.showerror(
+                "无法删除",
+                "该 CSV 缺少 WooCommerce 图片列（Type、SKU、Parent、Images、Attribute 1 value(s)），无法删除图片。",
+                parent=self.root)
+            self.set_status("无法删除：CSV 缺少必要的图片列")
+            return
 
         try:
-            plan = plan_image_delete(self.csv_path, product.sku, entry.file, entry.bound)
+            plan = plan_table_delete(self._table, product.sku, entry.file, entry.bound)
         except (ImageDeleteError, OSError) as exc:
             messagebox.showerror("无法删除", str(exc), parent=self.root)
             self.set_status(f"无法删除：{exc}")
             return
 
         lines = [
-            "确定要删除这张图片吗？",
+            "确定要暂存删除这张图片吗？",
             "",
             f"图片：{entry.file}",
             ("类型：颜色主图（绑定颜色：" + str(entry.color) + "）")
@@ -1436,82 +1638,239 @@ class PreviewApp:
         else:
             lines.append("· 变体行：无需修改（没有变体引用该图）")
         lines.append("")
-        local_path = None
-        if self.images_dir:
-            candidate = self.images_dir / entry.file
-            if candidate.is_file():
-                local_path = candidate
-        if plan.file_still_referenced:
-            lines.append("· 本地图片仍被 CSV 中其他记录引用，将保留本地文件")
-        elif local_path is not None:
-            lines.append(
-                f"· 将同步删除本地图片文件：{local_path.parent.name}/{entry.file}（不可恢复）")
+        lines.append("· 暂存期间不修改原 CSV，也不删除本地图片文件")
+        local_exists = bool(self.images_dir and (self.images_dir / entry.file).is_file())
+        if local_exists:
+            lines.append(f"· 点击「导出」写回成功后，若 {entry.file} 不再被其他记录引用，"
+                         "将同步删除本地图片文件（不可恢复）")
         elif self.images_dir:
-            lines.append(f"· 本地图片目录中未找到 {entry.file}，仅移除 CSV 引用")
+            lines.append(f"· 本地图片目录中未找到 {entry.file}，导出后仅移除 CSV 引用")
         else:
-            lines.append("· 未找到本地图片目录，仅移除 CSV 引用")
-        lines.append(f"· 备份为同名 .bak 文件（{backup_path_for(self.csv_path).name}，只保留一份）")
+            lines.append("· 未找到本地图片目录，导出后仅移除 CSV 引用")
+        lines.append(f"· 点击「导出」时先备份为同名 .bak 文件（{backup_path_for(self.csv_path).name}，"
+                     "只保留一份），再写回原 CSV")
         lines.append("· 删除后该颜色将变为无绑定图片" if entry.bound else "· 删除后该细节图不再显示")
         lines.append("")
-        lines.append("确认删除吗？")
+        lines.append("确认暂存删除吗？")
 
-        if not messagebox.askyesno("删除图片", "\n".join(lines), icon="warning",
+        if not messagebox.askyesno("暂存删除图片", "\n".join(lines), icon="warning",
                                    default="no", parent=self.root):
             self.set_status("已取消删除")
             return
 
         gallery_idx = self.gallery_idx
-        csv_key = self.csv_path.resolve()
-        backup_target = backup_path_for(self.csv_path)
-        need_backup = csv_key not in self._backed_up_csvs or not backup_target.exists()
-        try:
-            applied, backup = apply_image_delete(
-                self.csv_path, product.sku, entry.file, entry.bound, backup=need_backup)
-        except (ImageDeleteError, OSError) as exc:
-            messagebox.showerror("删除失败", str(exc), parent=self.root)
-            self.set_status(f"删除失败：{exc}")
-            return
-        if backup is not None:
-            self._backed_up_csvs.add(csv_key)
+        apply_plan_to_table(self._table, plan)
+        self._pending_deletes.append({
+            "sku": product.sku,
+            "file": entry.file,
+            "bound": entry.bound,
+            "color": entry.color or "",
+        })
 
-        # CSV 已写回成功，再处理本地图片：仍被其他记录引用时保留文件
-        if applied.file_still_referenced:
-            file_status, file_detail = "kept", ""
-        else:
-            file_status, file_detail = delete_local_image(self.images_dir, entry.file)
-
-        parts = [f"已删除图片：{entry.file}（"]
+        parts = [f"已暂存删除：{entry.file}（"]
         targets = []
-        if applied.variable_changed:
+        if plan.variable_changed:
             targets.append("主体行")
-        if applied.variation_changes:
-            targets.append(f"{len(applied.variation_changes)} 个变体行")
+        if plan.variation_changes:
+            targets.append(f"{len(plan.variation_changes)} 个变体行")
         parts.append(" + ".join(targets) + "）")
         if entry.bound:
             parts.append(f" · 颜色「{entry.color}」已无绑定图片")
-        if file_status == "deleted":
-            parts.append(" · 本地图片文件已同步删除")
-        elif file_status == "kept":
-            parts.append(" · 本地图片仍被其他记录引用，已保留")
-        elif file_status == "missing":
-            if self.images_dir:
-                parts.append(" · 本地图片文件未找到，仅移除 CSV 引用")
-            else:
-                parts.append(" · 未找到图片目录，本地图片未删除")
-        elif file_status == "failed":
-            parts.append(f" · 本地图片删除失败：{file_detail}")
-            messagebox.showwarning(
-                "本地图片未删除",
-                f"CSV 引用已删除，但本地图片文件删除失败：\n{entry.file}\n\n{file_detail}",
-                parent=self.root)
-        else:
-            parts.append(f" · 本地图片未删除：{file_detail}")
-        parts.append(f" · 备份：{backup_target.name}（{'已更新' if backup is not None else '沿用，未重复生成'}）")
-        self._reload_after_delete(product.sku, gallery_idx, "".join(parts))
+        parts.append(f" · 待导出 {self._pending_count()} 项 · 点击「导出」写回 CSV 并备份")
+        self._refresh_from_table(product.sku, gallery_idx, "".join(parts))
 
-    def _reload_after_delete(self, sku, gallery_idx, message):
+    def _refresh_from_table(self, sku, gallery_idx, message):
+        """暂存删除后只用内存表格重建界面，不重新读取磁盘、不丢搜索筛选状态。"""
+        if self._table is None:
+            self.set_status(message)
+            return
+        products = build_products(table_to_dict_rows(self._table))
+        if not products:
+            self.set_status(message)
+            return
         search = self.search_var.get()
         category = self.category_var.get()
+        self.products = products
+        cats = sorted({cat for item in products for cat in item.categories})
+        values = ["全部分类"] + cats
+        self.category_combo.configure(values=values)
+        self.category_var.set(category if category in values else "全部分类")
+        if search:
+            self.search_var.set(search)
+        self._update_summary()
+        self._apply_filters()
+        target = next((i for i, item in enumerate(self.filtered) if item.sku == sku), None)
+        if target is not None:
+            self.select_product(target, scroll=True, force=True)
+            if self.gallery:
+                self.set_gallery(max(0, min(gallery_idx, len(self.gallery) - 1)))
+        self._update_pending_ui()
+        self.set_status(message)
+
+    # --------------------------------------------------------
+    # Rename product (main row + variation rows in sync)
+    # --------------------------------------------------------
+
+    def _make_dialog_modal(self, dlg):
+        dlg.transient(self.root)
+        dlg.update_idletasks()
+        width = max(500, dlg.winfo_reqwidth())
+        height = dlg.winfo_reqheight()
+        rx = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - width) // 2)
+        ry = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - height) // 2)
+        dlg.geometry(f"{width}x{height}+{rx}+{ry}")
+        dlg.resizable(False, False)
+        dlg.grab_set()
+        dlg.focus_force()
+
+    def edit_product_name(self):
+        if not self.csv_path or not self.filtered or not (0 <= self.selected_idx < len(self.filtered)):
+            self.set_status("当前没有可改名的商品")
+            return
+        if self._table is None:
+            messagebox.showerror(
+                "无法修改名称",
+                "该 CSV 缺少 WooCommerce 必要列（Type、SKU、Name、Parent、Images、Attribute 1 value(s)），"
+                "无法修改商品名称。",
+                parent=self.root)
+            self.set_status("无法修改名称：CSV 缺少必要的列")
+            return
+        product = self.filtered[self.selected_idx]
+        self._open_rename_dialog(product)
+
+    def _open_rename_dialog(self, product):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("修改商品名称")
+        dlg.configure(bg=C["card"])
+
+        body = tk.Frame(dlg, bg=C["card"])
+        body.pack(fill=tk.BOTH, expand=True, padx=22, pady=18)
+        body.columnconfigure(0, weight=1)
+
+        tk.Label(body, text="修改商品名称", bg=C["card"], fg=C["text"], font=FONT_SECTION,
+                 anchor="w").grid(row=0, column=0, sticky="w")
+        tk.Label(body, text=f"{product.sku} · 主体行 + {product.variation_count} 个变体行",
+                 bg=C["card"], fg=C["muted"], font=FONT_CAPTION, anchor="w").grid(
+            row=1, column=0, sticky="w", pady=(2, 10))
+
+        entry_wrap = tk.Frame(body, bg=C["input"], highlightthickness=1,
+                              highlightbackground=C["line"])
+        entry_wrap.grid(row=2, column=0, sticky="ew")
+        name_var = tk.StringVar(master=dlg, value=product.name)
+        entry = tk.Entry(
+            entry_wrap, textvariable=name_var, width=48, bg=C["input"], fg=C["text"],
+            insertbackground=C["text"], selectbackground=C["select"],
+            selectforeground=C["select_fg"], relief=tk.FLAT, bd=0, font=FONT_BODY)
+        entry.pack(fill=tk.X, padx=10, ipady=7)
+        entry.bind("<FocusIn>", lambda e: entry_wrap.config(highlightbackground=C["focus"]))
+        entry.bind("<FocusOut>", lambda e: entry_wrap.config(highlightbackground=C["line"]))
+        entry.select_range(0, "end")
+        entry.icursor("end")
+
+        tk.Label(
+            body,
+            text="主体行与该商品的全部变体行会同步改名；变体行保留原属性后缀"
+                 "（如 -Green,S 或多属性后缀），只替换前面的商品名。",
+            bg=C["card"], fg=C["muted"], font=FONT_CAPTION, wraplength=440,
+            justify=tk.LEFT, anchor="w").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        error_label = tk.Label(body, text="", bg=C["card"], fg="#e0a0a0",
+                               font=FONT_CAPTION, anchor="w")
+        error_label.grid(row=4, column=0, sticky="w", pady=(4, 0))
+
+        buttons = tk.Frame(body, bg=C["card"])
+        buttons.grid(row=5, column=0, sticky="e", pady=(6, 0))
+
+        def submit(*_event):
+            new_name = name_var.get().strip()
+            if not new_name:
+                error_label.configure(text="商品名称不能为空")
+                entry.focus_set()
+                return
+            if new_name == product.name:
+                dlg.destroy()
+                self.set_status("商品名称未修改")
+                return
+            dlg.destroy()
+            self.rename_product(product.sku, new_name)
+
+        self._button(buttons, "取消", dlg.destroy, padx=14, pady=4).pack(
+            side=tk.RIGHT, padx=(0, 8))
+        self._button(buttons, "暂存修改", submit, kind="primary", padx=14, pady=4).pack(
+            side=tk.RIGHT)
+        entry.bind("<Return>", submit)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        self._make_dialog_modal(dlg)
+        entry.focus_set()
+        self.root.wait_window(dlg)
+
+    def rename_product(self, sku, new_name):
+        if self._table is None:
+            messagebox.showerror(
+                "无法修改名称",
+                "该 CSV 缺少 WooCommerce 必要列，无法修改商品名称。",
+                parent=self.root)
+            self.set_status("无法修改名称：CSV 缺少必要的列")
+            return False
+        new_name = (new_name or "").strip()
+        if not new_name:
+            messagebox.showwarning("无法修改名称", "商品名称不能为空。", parent=self.root)
+            self.set_status("商品名称不能为空")
+            return False
+        try:
+            plan = plan_table_rename(self._table, sku, new_name)
+        except (NameEditError, OSError) as exc:
+            messagebox.showerror("无法修改名称", str(exc), parent=self.root)
+            self.set_status(f"无法修改名称：{exc}")
+            return False
+        if plan.is_noop:
+            self.set_status("商品名称未修改")
+            return False
+
+        apply_name_plan_to_table(self._table, plan)
+        baseline = self._name_baseline.get(sku)
+        if baseline is None:
+            baseline = plan.old_name
+            self._name_baseline[sku] = baseline
+        if new_name == baseline:
+            self._pending_names.pop(sku, None)
+        else:
+            self._pending_names[sku] = new_name
+
+        targets = []
+        if plan.variable_changed:
+            targets.append("主体行")
+        if plan.variation_changes:
+            targets.append(f"{len(plan.variation_changes)} 个变体行")
+        target_text = " + ".join(targets) if targets else "无变化"
+        if sku in self._pending_names:
+            message = f"已暂存改名：{plan.old_name} → {plan.new_name}（{target_text}）"
+        else:
+            message = f"已恢复商品原名：{plan.old_name} → {plan.new_name}（{target_text}）"
+        pending_total = self._pending_count()
+        if pending_total:
+            message += f" · 待导出 {pending_total} 项 · 点击「导出」写回 CSV 并备份"
+        else:
+            message += " · 已无待导出修改"
+        self._refresh_from_table(sku, self.gallery_idx, message)
+        return True
+
+    def discard_pending_changes(self):
+        n = self._pending_count()
+        if not n:
+            self.set_status("没有可放弃的暂存修改")
+            return
+        desc = self._pending_desc()
+        if not messagebox.askyesno(
+                "放弃修改",
+                f"确定放弃 {desc}并恢复原 CSV 内容吗？\n\n未导出的修改将全部丢失。",
+                icon="warning", default="no", parent=self.root):
+            self.set_status("已取消放弃修改")
+            return
+        search = self.search_var.get()
+        category = self.category_var.get()
+        current_sku = None
+        if self.filtered and 0 <= self.selected_idx < len(self.filtered):
+            current_sku = self.filtered[self.selected_idx].sku
         if not self.load_csv(self.csv_path, quiet=True):
             return
         if search:
@@ -1520,14 +1879,138 @@ class PreviewApp:
             values = list(self.category_combo.cget("values"))
             self.category_var.set(category if category in values else "全部分类")
         self._apply_filters()
-        target = next((i for i, item in enumerate(self.filtered) if item.sku == sku), None)
-        if target is None:
-            self.set_status(message)
+        if current_sku:
+            target = next((i for i, item in enumerate(self.filtered) if item.sku == current_sku), None)
+            if target is not None:
+                self.select_product(target, scroll=True, force=True)
+        self.set_status("已放弃暂存修改并重新载入原 CSV")
+
+    def export_changes(self):
+        deletes = len(self._pending_deletes)
+        renames = len(self._pending_names)
+        if not deletes and not renames:
+            self.set_status("没有待导出的修改")
             return
-        self.select_product(target, scroll=True, force=True)
-        if self.gallery:
-            self.set_gallery(max(0, min(gallery_idx, len(self.gallery) - 1)))
+        if not self.csv_path or self._table is None:
+            self.set_status("当前没有可导出的 CSV")
+            return
+        if not self._csv_unchanged():
+            messagebox.showwarning(
+                "CSV 已变化",
+                "CSV 在打开后已被其他程序修改，未执行导出。\n"
+                "可点击「放弃修改」重新载入后再操作。",
+                parent=self.root)
+            self.set_status("CSV 已被外部修改，未导出")
+            return
+
+        csv_path = Path(self._table.path)
+        backup_target = backup_path_for(csv_path)
+        files = []
+        for item in self._pending_deletes:
+            if item["file"] not in files:
+                files.append(item["file"])
+        change_lines = []
+        if deletes:
+            change_lines.append(f"暂存删除：{deletes} 项（涉及 {len(files)} 个图片文件）")
+        if renames:
+            change_lines.append(f"暂存改名：{renames} 款（主体行与变体行同步更新）")
+        lines = [
+            "确定导出暂存的修改吗？",
+            "",
+            f"目标 CSV：{csv_path.name}",
+            *change_lines,
+            "",
+            f"· 先将当前 CSV 备份为 {backup_target.name}（只保留一份，旧备份会被覆盖）",
+            "· 再将暂存修改原子写回原 CSV 路径",
+        ]
+        if deletes:
+            lines.append("· 写回成功后，若本地图片不再被其他记录引用，将同步删除本地图片文件（不可恢复）")
+        lines += ["", "确认导出吗？"]
+        if not messagebox.askyesno("导出修改", "\n".join(lines), icon="warning",
+                                   default="yes", parent=self.root):
+            self.set_status("已取消导出")
+            return
+
+        try:
+            _path, backup = export_csv_with_backup(self._table, backup=True)
+        except (OSError, ImageDeleteError) as exc:
+            messagebox.showerror(
+                "导出失败", f"写回 CSV 失败：{exc}\n\n原 CSV 未被修改。", parent=self.root)
+            self.set_status(f"导出失败：{exc}")
+            return
+        try:
+            stat = csv_path.stat()
+            self._csv_stat = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            self._csv_stat = None
+
+        failures = []
+        local_text = ""
+        if deletes:
+            deleted = kept = missing = 0
+            if self.images_dir:
+                for filename in files:
+                    if file_still_referenced_in_table(self._table, filename):
+                        kept += 1
+                        continue
+                    status, detail = delete_local_image(self.images_dir, filename)
+                    if status == "deleted":
+                        deleted += 1
+                    elif status == "missing":
+                        missing += 1
+                    else:
+                        failures.append((filename, detail))
+            if not self.images_dir:
+                local_parts = ["未找到图片目录，未删除本地文件"]
+            else:
+                if deleted:
+                    local_parts = [f"删除 {deleted} 张"]
+                else:
+                    local_parts = []
+                if kept:
+                    local_parts.append(f"保留 {kept} 张（仍被引用）")
+                if missing:
+                    local_parts.append(f"未找到 {missing} 张")
+                if failures:
+                    local_parts.append(f"删除失败 {len(failures)} 张")
+                if not local_parts:
+                    local_parts.append("无需处理")
+            local_text = "、".join(local_parts)
+
+        for name_sku, new_name in self._pending_names.items():
+            self._name_baseline[name_sku] = new_name
+        self._pending_deletes = []
+        self._pending_names = {}
+        self._update_summary()
+        self._update_pending_ui()
+
+        change_parts = []
+        if deletes:
+            change_parts.append(f"{deletes} 项删除")
+        if renames:
+            change_parts.append(f"{renames} 款改名")
+        change_text = " + ".join(change_parts)
+        message = f"已导出：写回 {csv_path.name}（{change_text}） · 备份：{backup.name}"
+        if deletes:
+            message += f" · 本地图片：{local_text}"
         self.set_status(message)
+
+        detail_lines = [f"已写回：{csv_path.name}"]
+        if deletes:
+            detail_lines.append(f"删除图片：{deletes} 项")
+        if renames:
+            detail_lines.append(f"改名：{renames} 款（主体行与变体行同步）")
+        detail_lines.append(f"备份：{backup.name}")
+        if deletes:
+            detail_lines.append(f"本地图片：{local_text}")
+        if failures:
+            failure_lines = [f"{name}：{detail}" for name, detail in failures]
+            messagebox.showwarning(
+                "导出完成，但部分本地图片未删除",
+                "CSV 已写回并生成备份，但以下本地图片删除失败：\n\n" + "\n".join(failure_lines),
+                parent=self.root)
+        else:
+            messagebox.showinfo("导出成功", "\n".join(detail_lines), parent=self.root)
 
     def _show_empty_state(self):
         self._render_detail(None)

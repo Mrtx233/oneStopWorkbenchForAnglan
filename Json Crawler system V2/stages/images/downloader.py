@@ -22,6 +22,16 @@ except ImportError:
 
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.avif'}
 RETRYABLE_STATUS = {408, 425, 429}
+# 新下载的图片统一输出为该尺寸（历史缓存文件按原样复用，不重新处理）。
+TARGET_IMAGE_SIZE = (600, 600)
+# Pillow 9+ 推荐 Image.Resampling.LANCZOS；旧版本退回模块级常量；未安装 Pillow 时为 None。
+if Image is not None:
+    try:
+        _LANCZOS = Image.Resampling.LANCZOS
+    except AttributeError:
+        _LANCZOS = Image.LANCZOS
+else:
+    _LANCZOS = None
 
 
 def split_image_values(value):
@@ -35,24 +45,45 @@ def split_urls(value):
             if urlsplit(part).scheme.lower() in {'http', 'https'}]
 
 
-def _image_data(content, content_type, url):
-    """返回图片字节和扩展名。有 Pillow 时校验图片并统一为 JPEG，透明区域填白。
+def _to_rgb(image):
+    """将任意模式图片转为 RGB；带透明通道的图片按白色背景合成。"""
+    if image.mode in {'RGBA', 'LA', 'P'}:
+        rgba = image.convert('RGBA')
+        background = Image.new('RGB', rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel('A'))
+        return background
+    if image.mode != 'RGB':
+        return image.convert('RGB')
+    return image
 
+
+def _fit_to_square(image, size=TARGET_IMAGE_SIZE):
+    """等比缩放到目标框内（小图会被放大），剩余区域用白色居中填充，返回恰好 size 的 RGB 图片。"""
+    target_w, target_h = size
+    width, height = image.size
+    if width <= 0 or height <= 0:
+        raise ValueError('图片尺寸无效')
+    scale = min(target_w / width, target_h / height)
+    new_w = max(1, min(target_w, round(width * scale)))
+    new_h = max(1, min(target_h, round(height * scale)))
+    if (new_w, new_h) != (width, height):
+        image = image.resize((new_w, new_h), _LANCZOS)
+    canvas = Image.new('RGB', size, (255, 255, 255))
+    canvas.paste(image, ((target_w - new_w) // 2, (target_h - new_h) // 2))
+    return canvas
+
+
+def _image_data(content, content_type, url):
+    """返回图片字节和扩展名。有 Pillow 时校验图片并统一为 600×600 的 JPEG，透明区域填白。
+
+    输出尺寸固定为 TARGET_IMAGE_SIZE：先等比缩放使整张图落入目标框内，再白色居中补齐空白。
     缺少 Pillow 时保留原始字节，根据响应类型或网址后缀推断格式，无法识别则抛出 ValueError。
     """
     if Image is not None:
         try:
             image = Image.open(BytesIO(content))
             image.load()
-            if image.format in {'JPEG', 'JPG'} and image.mode in {'RGB', 'L'}:
-                return content, '.jpg'
-            if image.mode in {'RGBA', 'LA', 'P'}:
-                rgba = image.convert('RGBA')
-                background = Image.new('RGB', rgba.size, (255, 255, 255))
-                background.paste(rgba, mask=rgba.getchannel('A'))
-                image = background
-            else:
-                image = image.convert('RGB')
+            image = _fit_to_square(_to_rgb(image))
             output = BytesIO()
             image.save(output, format='JPEG', quality=90)
             return output.getvalue(), '.jpg'

@@ -77,6 +77,35 @@ class ImageDeleteError(Exception):
     """删除图片引用失败（找不到商品/图片、CSV 不可写等）。"""
 
 
+class NameEditError(Exception):
+    """修改商品名称失败（找不到商品、名称为空、CSV 缺少列等）。"""
+
+
+@dataclass(eq=False)
+class NameChangePlan:
+    """一次商品改名预演：主体行与变体行同步修改名称。
+
+    变体行保留原属性后缀（如 ``-Green,S`` 或多属性 ``-Green,S,Cotton``），
+    只替换前面的商品名。
+    """
+
+    sku: str
+    old_name: str
+    new_name: str
+    variable_row: int = -1
+    variable_changed: bool = False
+    # (CSV 数据行下标, 变体 SKU, 旧名称, 新名称)
+    variation_changes: list[tuple[int, str, str, str]] = field(default_factory=list)
+
+    @property
+    def total_rows(self) -> int:
+        return (1 if self.variable_changed else 0) + len(self.variation_changes)
+
+    @property
+    def is_noop(self) -> bool:
+        return not self.variable_changed and not self.variation_changes
+
+
 @dataclass(eq=False)
 class ImageDeletePlan:
     """一次图片引用删除的预演结果。"""
@@ -97,6 +126,17 @@ class ImageDeletePlan:
     @property
     def total_rows(self) -> int:
         return (1 if self.variable_changed else 0) + len(self.variation_changes)
+
+
+@dataclass(eq=False)
+class CsvTable:
+    """内存中的原始 CSV 表格，保留编码与换行符以便导出时原样写回。"""
+
+    path: Path
+    header: list[str]
+    rows: list[list[str]]
+    encoding: str
+    newline: str
 
 
 # ============================================================
@@ -388,14 +428,14 @@ def _build_product(row, variations) -> Product:
 # 删除图片引用（写回 CSV）
 # ============================================================
 
-_DELETE_COLUMNS = ("Type", "SKU", "Parent", "Images", "Attribute 1 value(s)")
+_DELETE_COLUMNS = ("Type", "SKU", "Name", "Parent", "Images", "Attribute 1 value(s)")
 
 
 def _split_urls(cell) -> list[str]:
     return [part.strip() for part in str(cell or "").split(",") if part.strip()]
 
 
-def _load_csv_table(path):
+def read_csv_table(path) -> CsvTable:
     """读取原始 CSV 表格，同时记录编码与换行符以便原样写回。"""
     path = Path(path)
     raw = path.read_bytes()
@@ -417,7 +457,12 @@ def _load_csv_table(path):
     missing = [name for name in _DELETE_COLUMNS if name not in header]
     if missing:
         raise ImageDeleteError("CSV 缺少列 " + "、".join(missing) + "，不是 WooCommerce 商品 CSV")
-    return header, rows, encoding, newline
+    return CsvTable(path=path, header=header, rows=rows, encoding=encoding, newline=newline)
+
+
+def table_to_dict_rows(table: CsvTable) -> list[dict]:
+    """把内存表格转成 build_products 需要的字典行（与 read_wp_csv 输出一致）。"""
+    return [dict(zip(table.header, row)) for row in table.rows]
 
 
 def _row_cell(row, index) -> str:
@@ -497,12 +542,133 @@ def _compute_file_still_referenced(header, rows, plan: ImageDeletePlan) -> bool:
     return False
 
 
-def plan_image_delete(csv_path, sku, filename, bound=True) -> ImageDeletePlan:
-    """只读预演：列出删除该图片会改动的行，不写文件。"""
-    path = Path(csv_path)
-    header, rows, _encoding, _newline = _load_csv_table(path)
-    plan = _plan_from_table(path, header, rows, sku, filename)
+def plan_table_delete(table: CsvTable, sku, filename, bound=True) -> ImageDeletePlan:
+    """基于内存表格只读预演：列出删除该图片会改动的行，不修改表格也不写盘。"""
+    plan = _plan_from_table(table.path, table.header, table.rows, sku, filename)
     plan.bound = bool(bound)
+    return plan
+
+
+def plan_image_delete(csv_path, sku, filename, bound=True) -> ImageDeletePlan:
+    """只读预演：从磁盘读取表格，列出删除该图片会改动的行，不写文件。"""
+    table = read_csv_table(csv_path)
+    return plan_table_delete(table, sku, filename, bound)
+
+
+def apply_plan_to_table(table: CsvTable, plan: ImageDeletePlan) -> ImageDeletePlan:
+    """把删除计划应用到内存表格（只改内存，不写盘、不备份、不删本地文件）。"""
+    idx_images = table.header.index("Images")
+    row_numbers = [plan.variable_row] if plan.variable_row >= 0 else []
+    row_numbers.extend(row_no for row_no, _sku, _color in plan.variation_changes)
+    for row_no in row_numbers:
+        if not 0 <= row_no < len(table.rows):
+            continue
+        row = table.rows[row_no]
+        if idx_images >= len(row):
+            continue
+        urls = _split_urls(row[idx_images])
+        remaining = [url for url in urls if url_filename(url) != plan.filename]
+        if len(remaining) != len(urls):
+            row[idx_images] = ", ".join(remaining)
+    return plan
+
+
+def file_still_referenced_in_table(table: CsvTable, filename) -> bool:
+    """表格任意行/列中是否仍出现该文件名（用于导出后判断能否删除本地图片）。"""
+    for row in table.rows:
+        for value in row:
+            if _mentions_file(value, filename):
+                return True
+    return False
+
+
+# ============================================================
+# 商品改名（主体行 + 变体行同步）
+# ============================================================
+
+def _attribute_value_columns(header) -> list[int]:
+    """按 Attribute N 的序号返回 Attribute N value(s) 列下标（支持多属性）。"""
+    columns = []
+    for idx, name in enumerate(header):
+        match = re.fullmatch(r"Attribute\s+(\d+)\s+value\(s\)", str(name).strip(), re.IGNORECASE)
+        if match:
+            columns.append((int(match.group(1)), idx))
+    return [idx for _order, idx in sorted(columns)]
+
+
+def _variation_name_suffix(old_var_name, old_parent_name, attr_values) -> str:
+    """提取变体名称的属性后缀（含分隔符如 ``-Green,S``）。
+
+    优先保留原变体名中主体名之后的内容，确保多属性、自定义分隔符原样保留；
+    原名称不以主体名开头时，退回按 Attribute N 值用逗号拼接。
+    """
+    old_var = (old_var_name or "").strip()
+    old_parent = (old_parent_name or "").strip()
+    if old_parent and old_var.startswith(old_parent):
+        return old_var[len(old_parent):]
+    attr_text = ",".join(attr_values)
+    return f"-{attr_text}" if attr_text else ""
+
+
+def plan_table_rename(table: CsvTable, sku, new_name) -> NameChangePlan:
+    """只读预演改名：计算主体行与所有变体行的新名称，不修改表格也不写盘。
+
+    主体行按 SKU 匹配（Type 不为 variation）；变体行按 Parent == SKU 匹配。
+    变体行保留原属性后缀（如 ``-Green,S`` 或 ``-Green,S,Cotton``），仅替换商品名。
+    """
+    new_name = (new_name or "").strip()
+    if not new_name:
+        raise NameEditError("商品名称不能为空")
+    header = table.header
+    if "Name" not in header:
+        raise NameEditError("CSV 缺少 Name 列，无法修改商品名称")
+    idx_type = header.index("Type")
+    idx_sku = header.index("SKU")
+    idx_name = header.index("Name")
+    idx_parent = header.index("Parent") if "Parent" in header else -1
+    attr_columns = _attribute_value_columns(header)
+
+    variable_row = -1
+    for row_no, row in enumerate(table.rows):
+        if _row_cell(row, idx_type).lower() != "variation" and _row_cell(row, idx_sku) == sku:
+            variable_row = row_no
+            break
+    if variable_row < 0:
+        raise NameEditError(f"CSV 中找不到商品 {sku} 的主体行")
+
+    old_name = _row_cell(table.rows[variable_row], idx_name)
+    plan = NameChangePlan(sku=sku, old_name=old_name, new_name=new_name, variable_row=variable_row)
+    if old_name != new_name:
+        plan.variable_changed = True
+
+    for row_no, row in enumerate(table.rows):
+        if _row_cell(row, idx_type).lower() != "variation":
+            continue
+        if idx_parent < 0 or _row_cell(row, idx_parent) != sku:
+            continue
+        old_var_name = _row_cell(row, idx_name)
+        attr_values = [_row_cell(row, col) for col in attr_columns]
+        attr_values = [value for value in attr_values if value]
+        suffix = _variation_name_suffix(old_var_name, old_name, attr_values)
+        new_var_name = f"{new_name}{suffix}"
+        if new_var_name != old_var_name:
+            plan.variation_changes.append(
+                (row_no, _row_cell(row, idx_sku), old_var_name, new_var_name))
+    return plan
+
+
+def apply_name_plan_to_table(table: CsvTable, plan: NameChangePlan) -> NameChangePlan:
+    """把改名计划应用到内存表格（只改内存，不写盘、不备份）。"""
+    idx_name = table.header.index("Name")
+    if plan.variable_changed and 0 <= plan.variable_row < len(table.rows):
+        row = table.rows[plan.variable_row]
+        if idx_name < len(row):
+            row[idx_name] = plan.new_name
+    for row_no, _sku, _old, new_var_name in plan.variation_changes:
+        if 0 <= row_no < len(table.rows):
+            row = table.rows[row_no]
+            if idx_name < len(row):
+                row[idx_name] = new_var_name
     return plan
 
 
@@ -518,39 +684,21 @@ def _make_backup(path: Path) -> Path:
     return backup
 
 
-def apply_image_delete(csv_path, sku, filename, bound=True, backup=True):
-    """从主体行（以及引用该图的变体行）删除图片 URL，写回前先备份。
+def export_csv_with_backup(table: CsvTable, backup=True):
+    """先备份原 CSV 为 <csv>.bak，再把内存表格原子写回原 CSV。
 
-    本函数只修改 CSV 中的引用；本地图片文件由调用方在写回成功后按
-    plan.file_still_referenced 判断是否调用 delete_local_image 同步删除。
-    备份为固定的 <csv>.bak（覆盖更新，不按次累加）；调用方可用 backup=False
-    跳过本次备份（例如同一会话内已经备份过）。
-    返回 (plan, backup_path 或 None)。
+    每次导出都会把当前磁盘上的原 CSV 复制为固定单份 .bak（覆盖旧备份），
+    只有备份成功后才写回；写回使用临时文件加 os.replace，失败不会留下半成品。
+    返回 (csv_path, backup_path 或 None)。
     """
-    path = Path(csv_path)
-    header, rows, encoding, newline = _load_csv_table(path)
-    plan = _plan_from_table(path, header, rows, sku, filename)
-    plan.bound = bool(bound)
-    idx_images = header.index("Images")
-
-    for row_no, row, _sk, _color in [(plan.variable_row, rows[plan.variable_row], "", "")] + [
-            (row_no, rows[row_no], v_sku, color) for row_no, v_sku, color in plan.variation_changes]:
-        if row_no < 0:
-            continue
-        if idx_images >= len(row):
-            continue
-        urls = _split_urls(row[idx_images])
-        remaining = [url for url in urls if url_filename(url) != filename]
-        if len(remaining) != len(urls):
-            row[idx_images] = ", ".join(remaining)
-
+    path = Path(table.path)
     backup_path = _make_backup(path) if backup else None
     tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
     try:
-        with tmp.open("w", encoding=encoding, newline="") as stream:
-            writer = csv.writer(stream, lineterminator=newline)
-            writer.writerow(header)
-            writer.writerows(rows)
+        with tmp.open("w", encoding=table.encoding, newline="") as stream:
+            writer = csv.writer(stream, lineterminator=table.newline)
+            writer.writerow(table.header)
+            writer.writerows(table.rows)
         os.replace(tmp, path)
     except Exception:
         try:
@@ -558,14 +706,15 @@ def apply_image_delete(csv_path, sku, filename, bound=True, backup=True):
         except OSError:
             pass
         raise
-    return plan, backup_path
+    return path, backup_path
 
 
 def delete_local_image(images_dir, filename):
     """删除本地图片目录中对应的图片文件。
 
-    应在 apply_image_delete 成功写回 CSV 且 plan.file_still_referenced 为 False
-    时调用。只允许删除 images_dir 直接子文件，避免相对路径越界。
+    应在 export_csv_with_backup 成功写回 CSV 且
+    file_still_referenced_in_table 为 False 时调用。
+    只允许删除 images_dir 直接子文件，避免相对路径越界。
     返回 (status, detail)，status 为：
     - ``deleted``：文件已删除
     - ``missing``：目录为空或文件不存在

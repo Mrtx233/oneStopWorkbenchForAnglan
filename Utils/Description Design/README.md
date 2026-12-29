@@ -7,7 +7,7 @@
 
 对描述 HTML 做：**查看渲染、编辑源码、批量处理、规整另存**。与采集流程解耦，只读写你选择的文件。
 
-只依赖 Python 标准库（`tkinter`、`json`、`csv`、`html.parser`），无需安装第三方包。
+基础编辑/预览只依赖 Python 标准库（`tkinter`、`json`、`csv`、`html.parser`）；**离线中文对照**是可选功能，需要 `ctranslate2` + `sentencepiece` 与本地英中模型（见下文「中文对照」）。
 
 ## 启动
 
@@ -26,7 +26,7 @@ Windows 下也可直接双击 `商品描述编辑器.py`（需已关联 Python�
 - **顶部工具栏**：`打开文件`（JSON / CSV）/ `保存修改` / `导出 JSON` 或 `导出 CSV`（打开后随格式变化）/ `描述列` 下拉（仅 CSV 可用）/ `匹配 [整句|关键词]` / `检查相同描述` / `批量新增` / `一键添加属性` / `浏览器预览`
 - **左栏**：商品列表（ID / 标题 / 字数 / 修改标记），支持搜索与 `有描述` / `全部行` / `已修改` 过滤
 - **中栏**：HTML 源码编辑区（加载时格式化换行缩进便于阅读，保存/导出时规整回紧凑单行）
-- **右栏**：近似所见即所得渲染预览；精确效果用「浏览器预览」
+- **右栏**：`渲染预览`（近似所见即所得）与 `中文对照`（离线英译中，点击译文定位源码）两个页签；精确效果用「浏览器预览」
 - **状态栏**：当前标题、修改状态；顶部右侧显示文件统计，加载后文件标签带 `· JSON` / `· CSV`
 
 快捷键：`Ctrl+S` 保存修改，`Alt+↑/↓` 切换商品。
@@ -104,6 +104,36 @@ JSON 顶层应为**商品记录数组**（对象列表），每条记录按字�
 
 把当前编辑区 HTML 生成临时 `.html` 文件并用系统浏览器打开，用于查看与浏览器完全一致的真实效果（含 `spz-accordion` 手风琴折叠行为、表格样式）；脚本与内联事件会在预览前被剥离。
 
+### 6. 中文对照（离线英译中，只读）
+
+用于快速看懂英文描述、定位对应源码。**翻译只显示在右侧，不写回 HTML，也不影响保存与导出。**
+
+- 切到右栏「中文对照」页签后自动翻译当前商品（也可点「翻译当前描述 / 重新翻译」）；在后台线程用本地 CPU 模型推理，不卡界面。
+- 译文按「渲染预览」的格式显示：标题层级、列表圆点与缩进、加粗、表格框线等结构保持不变，只把文本单元（`p`、`li`、`h1`~`h6`、`blockquote`、`dt`、`dd`、`figcaption`、`pre`，以及表格单元格）替换成中文；表格行按单元格分格翻译后重新对齐。
+- **点击任意译文段落 / 列表项 / 表格行**：中间源码区会选中并滚动到对应的英文标签区间；源码被修改后点击仍会按段落文本重新定位，同时提示「源码已修改」。
+- 内置术语表 `translation_glossary.json`（整句、字段名、常见取值、上下文取值四类精确匹配），命中时直接给出中文，例如 `Fit: Loose` → `版型：宽松`、`Sleeve Length: Long` → `袖长：长袖`；匹配不到才交给模型。
+- 未命中术语的段落经模型翻译；编号/代码类短串不送模型并保留原文；模型异常或未翻译的段落以灰色显示原文，仍可点击定位。
+- 结果按段缓存到 `translation_cache.json`（工具目录，不可写时退到 `%LOCALAPPDATA%\DescriptionEditor\`），重复段落与已翻过的商品基本瞬时显示。缓存可随时删除重建。
+
+#### 环境与模型
+
+```powershell
+# 一次性安装两个轻量依赖（无需 PyTorch、无需联网运行）
+.venv\Scripts\pip install ctranslate2 sentencepiece
+```
+
+模型目录：`Utils/Description Design/models/en-zh/`（需包含 `model/` 与 `sentencepiece.model`，约 81 MB）。来源为 Argos 语言包 `translate-en_zh-1_9.argosmodel`（OPUS-MT 英→中，经 CTranslate2 int8 量化；许可 CC-BY 4.0），解压时跳过不需要的 `stanza/` 目录即可。缺少模型或依赖时，中文对照页签会直接给出提示与所需命令，其它功能不受影响。
+
+命令行验证（不启动界面、不修改文件）：
+
+```powershell
+.venv\Scripts\python.exe "Utils/Description Design/translate_probe.py" SKU20949406
+```
+
+#### 效果边界
+
+模型定位是「能读、能定位」，不是精确对外译文：规格、运输、尺码、字段名一类结构化文案经术语表后基本可读；长营销句是直译，偶尔生硬或专有名词未翻译。翻译只作阅读辅助。
+
 ## 模块结构
 
 | 文件 | 职责 |
@@ -117,6 +147,9 @@ JSON 顶层应为**商品记录数组**（对象列表），每条记录按字�
 | `batch_delete.py` | 段落拆分、纯文本归一、整句/关键词匹配与删除 |
 | `batch_insert.py` | 新增内容规范化、已含判断、末尾追加 |
 | `product_attributes.py` | JSON `options` 与 CSV 属性列提取、属性列表块生成、前插 |
+| `translator.py` | 离线翻译纯逻辑：带偏移的段落提取 `extract_units`、术语表 `Glossary`、本地模型封装 `LocalTranslator`、缓存与服务 `TranslationService` |
+| `translation_glossary.json` | 可编辑的内置术语表（phrases / labels / terms / context_terms） |
+| `translate_probe.py` | 命令行试翻脚本，复用 `translator.py` 验证译文与耗时 |
 | `workbench_ui.py` | 深色主题色板与控件样式 |
 | `icon.ico` / `icon.png` | 应用图标：exe 文件图标（多尺寸 ICO）与窗口标题栏图标（PNG） |
 
@@ -145,3 +178,4 @@ $dir = (Resolve-Path "Utils/Description Design").Path
 - 构建产物在 `dist/DescriptionEditor.exe`（可重命名为中文名）；`build/` 是临时目录，可删除
 - 重新打包前先关闭正在运行的 exe，否则写入会失败
 - 若打包后启动异常，可先去掉 `--windowed` 再打一次，在控制台查看报错信息
+- **带中文对照的打包**：术语表 `translation_glossary.json` 用 `--add-data "$dir\translation_glossary.json;."` 打进包；模型放在 exe 同级的 `models/en-zh/`（不必打进 exe，便于单独替换）；翻译依赖用 `--collect-all ctranslate2 --collect-all sentencepiece` 收集。缓存文件 `translation_cache.json` 会写在 exe 同级目录（不可写时退回 `%LOCALAPPDATA%\DescriptionEditor\`）。

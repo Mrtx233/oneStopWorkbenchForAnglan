@@ -5,3 +5,6 @@ certifi
 requests
 lxml
 Pillow>=9.1
+# Description Design 离线中文对照（可选功能，模型见 Utils/Description Design/models/）
+ctranslate2
+sentencepiece
