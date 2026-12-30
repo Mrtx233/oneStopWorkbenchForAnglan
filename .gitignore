@@ -1,6 +1,7 @@
 Anglan_Crawler_Data/
 .venv/
 .workbuddy/
+.openidea/
 .idea/
 __pycache__/
 *.pyc
